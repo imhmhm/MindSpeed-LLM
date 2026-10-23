@@ -88,6 +88,19 @@ def process_args_v2(parser):
         argparse.ArgumentParser: Parser with MindSpeed-LLM arguments added.
     """
     MindSpeedFeaturesManager.register_features_args(parser)
+
+    # ---- MoE nested-model experiments (zhanghengheng/moe_exp) ----
+    group = parser.add_argument_group('MoE nested experiment (param freezing)')
+    group.add_argument('--trainable-regex', action='append', default=None,
+                       help='Regex (mcore param name) of parameters to keep trainable; '
+                            'repeatable. When set, only matching params are trainable.')
+    group.add_argument('--frozen-regex', action='append', default=None,
+                       help='Regex of parameters to freeze; repeatable; takes precedence '
+                            'over --trainable-regex.')
+    group.add_argument('--train-router-and-norm-only', action='store_true', default=False,
+                       help='Preset: train only MoE routers (*.mlp.router.*) and all norms. '
+                            'Freezes experts/attention/embeddings.')
+
     return parser
 
 

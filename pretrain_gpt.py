@@ -107,7 +107,8 @@ def model_provider(pre_process=True, post_process=True) -> Union[GPTModel, megat
             post_process=post_process
         )
 
-    return model
+    from mindspeed_llm.training.param_freeze import apply_param_freeze
+    return apply_param_freeze(model)
 
 
 def get_batch(data_iterator):

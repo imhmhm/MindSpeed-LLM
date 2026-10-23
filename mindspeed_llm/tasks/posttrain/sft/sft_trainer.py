@@ -316,7 +316,8 @@ class DeepSeek4SFTTrainer(SFTTrainer):
         else:
             raise ValueError("DeepSeek4 model is only supported with Megatron Core!")
 
-        return model
+        from mindspeed_llm.training.param_freeze import apply_param_freeze
+        return apply_param_freeze(model)
 
 
 def forward_step_in_sft_with_dualpipe(data_iterator, model, extra_block_kwargs=None):

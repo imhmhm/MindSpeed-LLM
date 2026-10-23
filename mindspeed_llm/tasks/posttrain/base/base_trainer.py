@@ -161,7 +161,8 @@ class BaseTrainer(ABC):
                 post_process=post_process
             )
 
-        return model
+        from mindspeed_llm.training.param_freeze import apply_param_freeze
+        return apply_param_freeze(model)
 
     @staticmethod
     @abstractmethod
