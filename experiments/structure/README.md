@@ -43,12 +43,14 @@ MODE=a0 bash experiments/structure/pretrain_340m.sh            # 其余环境变
 
 ## 已知问题
 
-1. **GDN ckpt 保存校验失败**：`decoder.layers.self_attention.dt_bias` 的默认
-   sharded-state-dict 包装在 TP1/PP1+DP 下触发 mcore
-   `validate_sharding_integrity` 异常（`Invalid access pattern`，A_log/in_proj_ba
-   等裸参数疑似同类）。当前用 `--ckpt-assume-constant-structure` 绕过；
-   **正式结论前必须验证 ckpt 内容正确性**（load 回来对比 loss / 转 HF 后跑推理），
-   并考虑给 GDN 层补自定义 `sharded_state_dict`。
+1. **GDN 混合层 + torch_dist 保存必炸（已修复）**：混合布局下逐层权重在 dist-ckpt
+   堆叠轴上有洞（dt_bias/A_log/in_proj_ba 只在 16/24 层、qkv 只在 8/24 层），
+   `save_preprocess → validate_sharding_integrity` 在首个保存点抛
+   `CheckpointingException`（实测 iter5000 崩溃，`--ckpt-assume-constant-structure`
+   仅在 `--ckpt-fully-parallel-save` 且已有缓存策略时才关校验，绕不过）。
+   **修复**：b 组（GDN hybrid）改用 `--ckpt-format torch`（legacy 逐层键，无堆叠
+   校验，且 convert_ckpt_v2 直接可读）；a 组保持 torch_dist（无洞，正常保存）。
+   彻底方案（给 GDN 模块按上游做法补 per-type `sharded_state_dict`）留作后续。
 2. B 组沿用 qwen3-next 家族默认（partial RoPE 0.25 + base 1e4），A 组用现代标准
    （full RoPE + base 1e5）——家族级对比，非单一变量；RoPE 消融见调研文档
    （Kimi NoPE vs Qwen 保留 RoPE 结论相反）。

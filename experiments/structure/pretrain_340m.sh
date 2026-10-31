@@ -158,6 +158,15 @@ OPTIMIZE_ARGS="
     --use-distributed-optimizer \
 "
 
+# Hybrid (GDN+attn) layer stacks have holes in the per-layer dist-ckpt sharding axis
+# (dt_bias/A_log/in_proj_ba exist on 16 of 24 layers; qkv on 8), which fails
+# validate_sharding_integrity at save time. Legacy torch format has per-layer keys and
+# saves fine; it is also directly readable by convert_ckpt_v2 (see eval_lmeval.sh).
+case $MODE in
+  b1_gdn2to1|b2_gdn6to1) CKPT_FORMAT_ARGS="--ckpt-format torch" ;;
+  *)                     CKPT_FORMAT_ARGS="" ;;
+esac
+
 TRAIN_ARGS="
     --micro-batch-size ${MBS} \
     --global-batch-size ${GBS} \
@@ -204,6 +213,7 @@ torchrun $DISTRIBUTED_ARGS pretrain_gpt.py \
     $MODEL_PARALLEL_ARGS \
     $OPTIMIZE_ARGS \
     $OUTPUT_ARGS \
+    $CKPT_FORMAT_ARGS \
     --save $RUN_DIR/ckpt \
     --distributed-backend nccl \
     --transformer-impl local \
