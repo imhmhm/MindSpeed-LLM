@@ -45,14 +45,20 @@ export HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_OFFLINE=1 TOKENIZERS_
 
 echo "=== eval: MODE=$MODE ckpt=$ITER_NAME -> $HF_DIR/$ITER_NAME (npu:$NPU) ==="
 
-# 1) distcp -> legacy pt (bridge) -> HF
+# 1) -> HF. b-family runs save legacy torch format (convert directly); a-family
+#    torch_dist needs the distcp_to_pt bridge first.
 if [ ! -f $HF_DIR/$ITER_NAME/model.safetensors.index.json ]; then
-  python experiments/structure/distcp_to_pt.py --ckpt-dir $CKPT_DIR --iters $ITER_NUM --out $RUN_DIR/s1_${MODE}_340m/ckpt_legacy
+  if [ -f $CKPT_DIR/$ITER_NAME/mp_rank_00/model_optim_rng.pt ]; then
+    LOAD_DIR=$CKPT_DIR
+  else
+    python experiments/structure/distcp_to_pt.py --ckpt-dir $CKPT_DIR --iters $ITER_NUM --out $RUN_DIR/s1_${MODE}_340m/ckpt_legacy
+    LOAD_DIR=$RUN_DIR/s1_${MODE}_340m/ckpt_legacy
+  fi
   python convert_ckpt_v2.py \
       --load-model-type mg \
       --save-model-type hf \
       --model-type-hf $HF_MODEL_TYPE \
-      --load-dir $RUN_DIR/s1_${MODE}_340m/ckpt_legacy \
+      --load-dir $LOAD_DIR \
       --ckpt-iter $ITER_NUM \
       --save-dir $HF_DIR/$ITER_NAME \
       --hf-cfg-dir experiments/structure/hf_cfg/$HF_CFG \
