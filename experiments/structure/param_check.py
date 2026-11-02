@@ -71,9 +71,106 @@ def main():
 
     print('\n=== per-layer anatomy at h1024 (script-verified from layer dumps) ===')
     print('qwen3 GQA16:4@128 attn block   5.24M  (q2048+k512+v512+o[1024,2048])')
-    print('qwen3-next gated attn @64      3.67M  (q2048+k256+v256+o[1024,1024])')
+    print('qwen3-next gated attn @64      3.67M  (q2048+k256+v256+o[1024,1028])')
     print('GDN block value-width 1024     5.26M  (qkvz4096+ba+conv+out1024)')
     print('GDN block value-width 1280     6.03M  (qkvz4608+ba+conv+out1280)')
+    print('Lfm2ShortConv k=7 attn block   4.20M  (in_proj 3H^2 + depthwise conv H*k + out H^2)')
+
+    print(three_dim_matrix())
+
+
+def three_dim_matrix():
+    """s1-v2 三维度矩阵参数核实（①类线性 conv | ②局部 swa | ③全局 gqa）。
+
+    块参数从真实模块逐参数求和（meta device）：GQA/gated/GDN 块取自 qwen3 /
+    qwen3_next 单层，conv 块单独实例化 HF Lfm2ShortConv（transformers 5.12.1 的
+    lfm2 已是 conv+attention 混合架构，layer_types 可配，self_attn 即
+    Lfm2ShortConv——conv 层无 q/k/v）。组装器先精确复现 a0/b1 真实模型总数
+    （校验 OK）后才输出假想混合，禁止手算。
+    SWA 层参数 == 同几何 GQA 层（滑窗只改 mask 不加权重，定义性）。
+    """
+    from transformers import Lfm2Config
+    from transformers.models.lfm2.modeling_lfm2 import Lfm2ShortConv
+
+    m = qwen3_model(12, 4096)
+    np_ = {k: p.numel() for k, p in m.named_parameters()}
+    def lsum(d, prefix):
+        return sum(v for k, v in d.items() if k.startswith(prefix))
+    attn_gqa = lsum(np_, 'model.layers.0.self_attn.')
+    mlp4096 = lsum(np_, 'model.layers.0.mlp.')
+    norms = lsum(np_, 'model.layers.0.') - attn_gqa - mlp4096
+    emb = np_['model.embed_tokens.weight']
+    final_norm = np_['model.norm.weight']
+
+    def conv_attn(k):
+        cfg = Lfm2Config(hidden_size=H, conv_L_cache=k, conv_bias=False)
+        with torch.device('meta'):
+            return sum(p.numel() for p in Lfm2ShortConv(cfg, 0).parameters())
+    attn_conv7 = conv_attn(7)
+
+    mn = {k: p.numel() for k, p in qwen3_next_model(12, 4096, interval=3, lnv=5).named_parameters()}
+    gdn_blk = lsum(mn, 'model.layers.0.linear_attn.')
+    gated_blk = lsum(mn, 'model.layers.2.self_attn.')
+    mlp_next = lsum(mn, 'model.layers.0.mlp.')
+    norms_ln = lsum(mn, 'model.layers.0.') - gdn_blk - mlp_next
+    norms_fa = lsum(mn, 'model.layers.2.') - gated_blk - mlp_next
+
+    def mlp_of(ffn):  # SwiGLU 3 矩阵，斜率 = 3H/ffn单位
+        return mlp4096 + 3 * H * (ffn - 4096)
+
+    def assemble(n_conv, n_swa, n_full, n_gdn, conv_ffn=4096):
+        return (emb + final_norm
+                + n_conv * (attn_conv7 + mlp_of(conv_ffn) + norms)
+                + (n_swa + n_full) * (attn_gqa + mlp_of(4096) + norms)
+                + n_gdn * (gdn_blk + mlp_of(4096) + norms_ln))
+
+    a0_real = sum(np_.values())
+    b1_asm = emb + final_norm + 8 * (gdn_blk + mlp_next + norms_ln) \
+        + 4 * (gated_blk + mlp_next + norms_fa)
+    lines = ['\n=== three-dimension matrix @12L/h1024/ffn4096/tied (assembler-verified) ===']
+    assert a0_real == assemble(0, 0, 12, 0), 'a0 assembler validation failed'
+    assert sum(mn.values()) == b1_asm, 'b1 assembler validation failed'
+    lines.append('validate: a0/b1 real-model totals reproduced exactly by block assembler [OK]')
+    a0 = a0_real
+    def show(tag, t):
+        lines.append(f'{tag:36s} {t/1e9:.4f}B  drift {100*(t-a0)/a0:+.3f}%')
+    show('a0   12gqa (pure-3-global)', a0)
+    show('a1   12swa w1024 (pure-2-local)', assemble(0, 12, 0, 0))
+    show('b1   8gdn+4gated 2:1', b1_asm)
+    show('b2   9gdn+3gated 3:1', emb + final_norm + 9*(gdn_blk+mlp_next+norms_ln)
+         + 3*(gated_blk+mlp_next+norms_fa))
+    show('c1   10swa+2gqa 5:1 (Gemma2/3)', assemble(0, 10, 2, 0))
+    show('c2   9swa+3gqa 3:1', assemble(0, 9, 3, 0))
+    show('d1   6c+3s+3f conv_ffn4480', assemble(6, 3, 3, 0, conv_ffn=4480))
+    show('d1t  8c+2s+2f conv_ffn4352', assemble(8, 2, 2, 0, conv_ffn=4352))
+    show('d2   6c+6s no-global (LFM2)', assemble(6, 6, 0, 0, conv_ffn=4480))
+    return '\n'.join(lines)
+
+
+def qwen3_model(num_layers, ffn, kv=4, head_dim=128, tie=True):
+    cfg = AutoConfig.for_model(
+        'qwen3', vocab_size=VOCAB, hidden_size=H, num_hidden_layers=num_layers,
+        intermediate_size=ffn, num_attention_heads=16, num_key_value_heads=kv,
+        head_dim=head_dim, tie_word_embeddings=tie, max_position_embeddings=4096,
+        rms_norm_eps=1e-6, rope_parameters={'rope_type': 'default', 'rope_theta': 100000})
+    with torch.device('meta'):
+        return AutoModelForCausalLM.from_config(cfg)
+
+
+def qwen3_next_model(num_layers, ffn, interval=3, kv=4, head_dim=64, tie=True,
+                     lnk=4, lnkd=256, lnv=4, lnvd=256):
+    layer_types = ['full_attention' if (i + 1) % interval == 0 else 'linear_attention'
+                   for i in range(num_layers)]
+    cfg = AutoConfig.for_model(
+        'qwen3_next', vocab_size=VOCAB, hidden_size=H, num_hidden_layers=num_layers,
+        intermediate_size=ffn, num_attention_heads=16, num_key_value_heads=kv,
+        head_dim=head_dim, linear_num_key_heads=lnk, linear_key_head_dim=lnkd,
+        linear_num_value_heads=lnv, linear_value_head_dim=lnvd, linear_conv_kernel_dim=4,
+        num_experts=0, tie_word_embeddings=tie, layer_types=layer_types,
+        max_position_embeddings=4096, rms_norm_eps=1e-6, partial_rotary_factor=0.25,
+        rope_parameters={'rope_type': 'default', 'rope_theta': 10000})
+    with torch.device('meta'):
+        return AutoModelForCausalLM.from_config(cfg)
 
 
 if __name__ == '__main__':
