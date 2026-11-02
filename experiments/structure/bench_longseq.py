@@ -2,8 +2,11 @@
 # Long-sequence throughput benchmark for the s1 structure experiments.
 #
 # Measures, per HF-converted checkpoint (see eval_lmeval.sh for conversion):
-#   - prefill: pure-forward tok/s at seq in {4k,8k,16k,32k,64k} (+ peak NPU memory)
-#   - decode:  step decode tok/s after a short prompt (use_cache=True), batch 1
+#   - prefill: pure-forward throughput at seq in {4k,8k,16k,32k,64k} (+ peak NPU memory)
+#   - decode:  step decode throughput after a short prompt (use_cache=True), batch 1
+#
+# All throughput numbers are per a single NPU (one model instance per device),
+# i.e. the reported tok/s IS tok/s/NPU.
 #
 # This is an inference-state structural-speed comparison (attn vs SWA vs GDN-recurrent),
 # not a quality eval; contexts beyond the 4k training length measure speed only.
@@ -63,8 +66,8 @@ def main():
             t = time_fn(lambda: model(ids, use_cache=False))
             tok_s = seq / t
             mem = torch.npu.max_memory_allocated() / 2**30 if torch.npu.is_available() else torch.cuda.max_memory_allocated() / 2**30
-            results['prefill'][seq] = {'sec': round(t, 4), 'tok_s': round(tok_s, 1), 'peak_gib': round(mem, 2)}
-            print(f'prefill seq={seq:6d}: {t*1e3:8.1f} ms  {tok_s:10.1f} tok/s  peak {mem:.2f} GiB', flush=True)
+            results['prefill'][seq] = {'sec': round(t, 4), 'tok_s_per_npu': round(tok_s, 1), 'peak_gib': round(mem, 2)}
+            print(f'prefill seq={seq:6d}: {t*1e3:8.1f} ms  {tok_s:10.1f} tok/s/NPU  peak {mem:.2f} GiB', flush=True)
             del ids
         except RuntimeError as e:
             results['prefill'][seq] = {'error': str(e)[:200]}
@@ -89,9 +92,9 @@ def main():
             dt = time.perf_counter() - t0
             mem = torch.npu.max_memory_allocated() / 2**30 if torch.npu.is_available() else torch.cuda.max_memory_allocated() / 2**30
             results['decode'] = {'prompt': args.decode_prompt, 'steps': args.decode_steps,
-                                 'sec': round(dt, 4), 'tok_s': round(args.decode_steps / dt, 1),
+                                 'sec': round(dt, 4), 'tok_s_per_npu': round(args.decode_steps / dt, 1),
                                  'peak_gib': round(mem, 2)}
-            print(f'decode: {args.decode_steps} steps in {dt:.3f}s -> {args.decode_steps/dt:.1f} tok/s, peak {mem:.2f} GiB', flush=True)
+            print(f'decode: {args.decode_steps} steps in {dt:.3f}s -> {args.decode_steps/dt:.1f} tok/s/NPU, peak {mem:.2f} GiB', flush=True)
     except RuntimeError as e:
         results['decode'] = {'error': str(e)[:200]}
         print(f'decode: FAILED {str(e)[:150]}', flush=True)

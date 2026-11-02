@@ -22,13 +22,19 @@ lr 3e-4 cosine→3e-5、warmup 1024、bf16、seed 42；数据为生产线同款 
 blend（加权总量 ~101B tokens：dclm_top 1 / siye_zh 1 / stack_edu 1 / megamath
 0.4+0.4 / exams 0.05+0.1+0.05），split 98,2,0（val loss 每 1000 步）。
 
-参数量：a0 ≈ 0.40B；b1/b2 ≈ 0.44B（GDN 层比 GQA 层重 ~2.6M；同底座换模块的直接
-对比，若 b 组显著胜出，再做 iso-param 对照（a0 加宽 ffn 或 25L））。
+参数量（iter_0020400 ckpt 逐键实测）：**a0/a1_swa 0.4027B，b1 0.4513B，b2 0.4605B**
+（untied emb+head 132.1M；attn 层 12.06M vs GDN 层 13.92M，即 GDN 每层 +1.86M）。
+命名沿用 GDN 论文的 "340M" 规格级（同 24L/h1024/ffn2816 但 tied embedding ≈0.336B），
+本实验 untied + vocab64512 后实际 0.40-0.46B。注意 megatron 日志对 b 组少报
+（打印 0.3965B，漏计 ~54.8M GDN 参数），以 ckpt 实测为准。b1 比 a0 多 12.1% 参数，
+iso-param 对照（a0 加宽 ffn 或 25L）在 b 组胜出后补。
 
 ### 训练轮次
 
-- 第一轮（筛选）：2.0B tokens（TRAIN_ITERS=20400），~6-10h/组
-- 第二轮（复验）：胜者 20B tokens 对齐 arXiv:2507.06457 的 GDN 论文预算
+- 第一轮（筛选）：2.0B tokens（TRAIN_ITERS=20400），~7.2h/组，wulan 4 卡串行
+- 第二轮（复验）：胜者 20B tokens 对齐 arXiv:2507.06457 的 GDN 论文预算——天级任务
+  **走云上**：生成 `wisemlops/jobs/debug-pretrain_structure_<winner>_340m_20b.sh` +
+  config yaml（仿 mtp demo 脚本），由用户启动
 
 ### 运行
 
