@@ -8,13 +8,20 @@
 
 ## 命名说明（重要）
 
-脚本/目录名中的 **`340m` 是 s1-v1（round-0）的历史命名**，实际参数量为
-0.4027-0.4605B（见下），并非 340M——当时沿用 GDN 论文 24L/h1024/ffn2816 规格名但
-改成了 untied+vocab64512。s1-v1 已因**出档（0.4B 超出 0.2-0.3B 档位）+ untied +
-参数漂移 +12%** 废弃为趋势参考（结果见 `structure/runs/RESULTS.md`），其 ckpt/日志/
-脚本（`pretrain_340m.sh`、`runs/s1_*_340m/`、`hf_cfg/qwen3_340m*`）保留供追溯，
-**不再投入训练**。s1-v2（12L/h1024/ffn4096/tied = 0.2800B 锚点）起用 `s1v2_` 前缀
-命名，避免规模误导。
+s1-v1（round-0）的历史脚本/目录曾用 **`340m` 命名**（沿用 GDN 论文 24L/h1024/ffn2816
+规格名），实际参数量为 0.4027-0.4605B（untied+vocab64512），并非 340M。s1-v1 已因
+**出档（0.4B 超出 0.2-0.3B 档位）+ untied + 参数漂移 +12%** 废弃为趋势参考（结果见
+`structure/runs/RESULTS.md`），**不再投入训练**。2026-11-02 已全部改名去掉 `340m`：
+
+| 旧名 | 新名 |
+|---|---|
+| `experiments/structure/pretrain_340m.sh` | `pretrain_s1v1.sh` |
+| `experiments/structure/hf_cfg/qwen3_340m[_swa]` | `hf_cfg/qwen3_s1v1[_swa]` |
+| `structure/runs/s1_<mode>_340m/` | `structure/runs/s1v1_<mode>/` |
+
+s1-v2（12L/h1024/ffn4096/tied = 0.2800B 锚点）起用 `s1v2_` 前缀命名。
+保留 `340M` 字样的仅剩上游资产：`examples/mcore/gated_deltanet`（官方规格名，tied）
+与冒烟脚本 `structure/scripts/smoke_gdn340m_4k.sh`（该冒烟即上游 340M 规格，名实相符）。
 
 ## s1-v1（round-0，已废弃）规格与实测
 
@@ -48,7 +55,7 @@ blend（加权总量 ~101B tokens：dclm_top 1 / siye_zh 1 / stack_edu 1 / megam
 
 ```bash
 cd $CODE_DIR
-MODE=a0 bash experiments/structure/pretrain_340m.sh            # 其余环境变量见脚本头
+MODE=a0 bash experiments/structure/pretrain_s1v1.sh   # 仅 round-0 复现入口；s1-v2 训练脚本待锚点拍板后另建
 ```
 
 评测：复用 `examples/mcore/gated_deltanet/evaluate_gated_deltanet_lmeval.sh`
