@@ -1,13 +1,22 @@
-# Structure Exp：小模型高效结构对比（0.3B dense，昇腾 910B）
+# Structure Exp：小模型高效结构对比（第一阶段 0.2-0.3B，昇腾 910B）
 
 在昇腾 910B（4 卡 DP）上对比 dense 小模型的 attention/序列混合结构，目标是找到
-**计算效率（长序列吞吐）与模型质量（val loss / lm-eval）** 兼顾的结构。第一阶段
-（s1）只做 dense、统一 24L/h1024/ffn2816 底座，只换"注意力家族"。
+**计算效率（长序列吞吐）与模型质量（val loss / lm-eval）** 兼顾的结构。
+当前实验矩阵（三类分解：①类线性 ②局部/稀疏 ③全局）见工作区
+`structure/exp_plan_stage1_0p3b.md` §2.2；调研背景（LFM3/GDN/KDA/NSA-DSA/
+昇腾算子支持矩阵）见 `structure/survey_attention_innovations_ascend910b.md`。
 
-调研背景（LFM3/GDN/KDA/NSA-DSA/昇腾算子支持矩阵）见工作区
-`structure/survey_attention_innovations_ascend910b.md`。
+## 命名说明（重要）
 
-## s1 实验矩阵
+脚本/目录名中的 **`340m` 是 s1-v1（round-0）的历史命名**，实际参数量为
+0.4027-0.4605B（见下），并非 340M——当时沿用 GDN 论文 24L/h1024/ffn2816 规格名但
+改成了 untied+vocab64512。s1-v1 已因**出档（0.4B 超出 0.2-0.3B 档位）+ untied +
+参数漂移 +12%** 废弃为趋势参考（结果见 `structure/runs/RESULTS.md`），其 ckpt/日志/
+脚本（`pretrain_340m.sh`、`runs/s1_*_340m/`、`hf_cfg/qwen3_340m*`）保留供追溯，
+**不再投入训练**。s1-v2（12L/h1024/ffn4096/tied = 0.2800B 锚点）起用 `s1v2_` 前缀
+命名，避免规模误导。
+
+## s1-v1（round-0，已废弃）规格与实测
 
 | MODE | 结构 | 层排布 | 说明 |
 |---|---|---|---|
@@ -24,16 +33,15 @@ blend（加权总量 ~101B tokens：dclm_top 1 / siye_zh 1 / stack_edu 1 / megam
 
 参数量（iter_0020400 ckpt 逐键实测）：**a0/a1_swa 0.4027B，b1 0.4513B，b2 0.4605B**
 （untied emb+head 132.1M；attn 层 12.06M vs GDN 层 13.92M，即 GDN 每层 +1.86M）。
-命名沿用 GDN 论文的 "340M" 规格级（同 24L/h1024/ffn2816 但 tied embedding ≈0.336B），
-本实验 untied + vocab64512 后实际 0.40-0.46B。注意 megatron 日志对 b 组少报
-（打印 0.3965B，漏计 ~54.8M GDN 参数），以 ckpt 实测为准。b1 比 a0 多 12.1% 参数，
-iso-param 对照（a0 加宽 ffn 或 25L）在 b 组胜出后补。
+注意 megatron 日志对 b 组少报（打印 0.3965B，漏计 ~54.8M GDN 参数），以 ckpt 实测
+为准。b1 比 a0 多 12.1% 参数的 iso-param 问题在 s1-v2 设计中修正（GDN value 宽度
+1280 补偿至 +0.07%，见 exp_plan §2.1 参数纪律/§2.2 矩阵）。
 
 ### 训练轮次
 
 - 第一轮（筛选）：2.0B tokens（TRAIN_ITERS=20400），~7.2h/组，wulan 4 卡串行
 - 第二轮（复验）：胜者 20B tokens 对齐 arXiv:2507.06457 的 GDN 论文预算——天级任务
-  **走云上**：生成 `wisemlops/jobs/debug-pretrain_structure_<winner>_340m_20b.sh` +
+  **走云上**：生成 `wisemlops/jobs/debug-pretrain_structure_s1v2_<winner>_20b.sh` +
   config yaml（仿 mtp demo 脚本），由用户启动
 
 ### 运行
