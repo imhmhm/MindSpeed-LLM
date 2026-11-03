@@ -75,5 +75,16 @@ MODE=a0 bash experiments/structure/pretrain_s1v1.sh   # 仅 round-0 复现入口
 2. B 组沿用 qwen3-next 家族默认（partial RoPE 0.25 + base 1e4），A 组用现代标准
    （full RoPE + base 1e5）——家族级对比，非单一变量；RoPE 消融见调研文档
    （Kimi NoPE vs Qwen 保留 RoPE 结论相反）。
-3. `--sliding-window` 在 `custom_dot_product_attention` 中全局改 `args.sparse_mode=4`，
-   A1 为全层 SWA（非 interleave）；interleave 变体（`--interleave-sliding-window`）后置。
+3. **`--sliding-window` 旧 sparse_mode=4 路径已废弃（s1-v1 a1_swa 数据因此无效）**：
+   910B 实测（S=4096，GQA 16:4@128，bf16，对照 fp32 手写参考）：
+   - `sparse_mode=4` + 显式 mask 在 S=4096 直接内核错 161001（tiling 上限，S≤2048 才可用）；
+   - `sparse_mode=4` + `mask=None` **静默算成完全双向注意力**（future token 泄漏，与
+     full-bidir 参考逐位一致到 1.6e-5）——s1-v1 a1_swa 当时走的就是这条，其历史数字
+     作废，需用新路线重跑。
+   **现行路线**（c1/c2 与今后 a1_swa）：显式 band bool mask（可见=因果∧i-j<W）+
+   `sparse_mode=0` + `pre_tockens=S`，与全因果显式 mask 同噪声地板（6.2e-4），训练态
+   吞吐与 a0 几乎持平（+1.4%）。逐层混合用 `--hybrid-layer-pattern`（f/s 串，长度=
+   num-layers）；'f' 层必须同时换成显式 [S,S] 因果 mask——mindspeed 全局
+   `get_attention_mask()` 是硬编码 2048×2048 压缩 mask，仅 sparse_mode=2 下合法。
+   准入测试：`experiments/structure/tests/test_hybrid_swa.py`（内核语义/forward 分支/
+   布线三级，含 2048 压缩 mask 回归项）。

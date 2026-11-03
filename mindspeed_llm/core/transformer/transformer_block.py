@@ -152,6 +152,29 @@ def transformer_block_init_wrapper(fn):
     return wrapper
 
 
+def _apply_hybrid_layer_pattern(layer, global_layer_number):
+    """Wire --hybrid-layer-pattern per-layer attention kinds onto built layers.
+
+    'f' layers get hybrid_sliding_window=None (forced full attention even when
+    --sliding-window is set globally); 's' layers get the --sliding-window size.
+    The attribute is consumed by CustomDotProductAttentionImpl.forward (see
+    _effective_sliding_window). Layers without a dot-product core attention
+    (e.g. GDN linear layers) are left untouched.
+    """
+    args = get_args()
+    pattern = getattr(args, 'hybrid_layer_pattern', None)
+    if not pattern:
+        return
+    kind = pattern[global_layer_number - 1]
+    core_attention = getattr(getattr(layer, 'self_attention', None), 'core_attention', None)
+    if core_attention is None or not hasattr(core_attention, 'layer_number'):
+        return
+    if kind == 's':
+        core_attention.hybrid_sliding_window = args.sliding_window
+    elif kind == 'f':
+        core_attention.hybrid_sliding_window = None
+
+
 def _transformer_block_build_layers(self):
     args = get_args()
     use_te = args.transformer_impl == "transformer_engine"
@@ -187,11 +210,13 @@ def _transformer_block_build_layers(self):
         # For noop layer
         if args.noop_layers and isinstance(args.noop_layers, set) and global_layer_number - 1 in args.noop_layers:
             return NoopTransformerLayer(global_layer_number)
-        return build_module(
+        layer = build_module(
             layer_spec,
             config=self.config,
             layer_number=layer_number,
         )
+        _apply_hybrid_layer_pattern(layer, global_layer_number)
+        return layer
 
     # offset is implicit in TransformerLayer
     self.layers = torch.nn.ModuleList(

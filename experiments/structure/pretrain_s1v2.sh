@@ -21,7 +21,8 @@
 #   a0/b1/b2 all run production fast kernels (FApNPU / triton-ascend GDN).
 #   d-family (gated short conv) currently has torch-baseline kernels only — its
 #   speed numbers are reference-only until the AscendC/triton-ascend conv lands.
-# c1/c2/d need --hybrid-layer-pattern (not yet implemented): refuse to run.
+# c1/c2 use --hybrid-layer-pattern (per-layer sliding window; admission tests in
+# experiments/structure/tests/test_hybrid_swa.py). d needs the conv module: refuse.
 set -e
 source /usr/local/Ascend/cann/set_env.sh 2>/dev/null || true
 
@@ -155,8 +156,28 @@ case $MODE in
         --loss-chunk-size 1024 \
         --no-enable-linear-qkv \
     " ;;
-  c1_swa5to1|c2_swa3to1|d1_tri|d2_conv_swa)
-    echo "MODE=$MODE requires --hybrid-layer-pattern (not yet implemented)"; exit 1 ;;
+  c1_swa5to1)  # [swa x5, full] x2 (Gemma 5:1 interleave), window 1024; 0.2800B
+    GPT_ARGS="
+        --spec mindspeed_llm.tasks.models.spec.qwen3_spec layer_spec \
+        --group-query-attention \
+        --num-query-groups 4 \
+        --kv-channels 128 \
+        --rotary-base 100000 \
+        --sliding-window 1024 \
+        --hybrid-layer-pattern sssssfsssssf \
+    " ;;
+  c2_swa3to1)  # [swa x3, full] x3 (global 1/4, full at {4,8,12} aligning b2), window 1024; 0.2800B
+    GPT_ARGS="
+        --spec mindspeed_llm.tasks.models.spec.qwen3_spec layer_spec \
+        --group-query-attention \
+        --num-query-groups 4 \
+        --kv-channels 128 \
+        --rotary-base 100000 \
+        --sliding-window 1024 \
+        --hybrid-layer-pattern sssfsssfsssf \
+    " ;;
+  d1_tri|d2_conv_swa)
+    echo "MODE=$MODE requires gated short conv module (not yet implemented)"; exit 1 ;;
   *) echo "unknown MODE=$MODE"; exit 1 ;;
 esac
 

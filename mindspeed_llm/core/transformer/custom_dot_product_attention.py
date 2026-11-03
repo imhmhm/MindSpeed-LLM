@@ -3,6 +3,7 @@
 
 import logging
 import math
+import os
 from typing import List
 
 import torch
@@ -28,6 +29,50 @@ except ImportError:
     rearrange = None
 
 ACTUAL_SEQ_LEN_THRESHOLD = 2048
+
+# Sentinel: hybrid_sliding_window attribute not set on this layer (no
+# --hybrid-layer-pattern) -> fall back to global --sliding-window behavior.
+_HYBRID_WINDOW_UNSET = object()
+
+# Shared exact sliding-window band masks, keyed by (seq_length, window, device).
+# Visible(causal) = i >= j and i - j < window; True in the mask = masked out.
+# npu_fusion_attention cannot express this natively: sparse_mode=4 errors out
+# with an explicit mask at seq 4096 on this CANN and silently computes FULL
+# BIDIRECTIONAL attention with mask=None (future-token leak; verified against
+# manual references in experiments/structure/tests/test_hybrid_swa.py). The
+# explicit band bool mask + sparse_mode=0 is exact to the bf16 noise floor.
+_SWA_BAND_MASK_CACHE = {}
+_SWA_CAUSAL_MASK_CACHE = {}
+
+
+def _swa_band_mask(seq_length, window, device):
+    key = (seq_length, window, str(device))
+    mask = _SWA_BAND_MASK_CACHE.get(key)
+    if mask is None:
+        i = torch.arange(seq_length, device=device).unsqueeze(-1)
+        j = torch.arange(seq_length, device=device).unsqueeze(0)
+        mask = (i < j) | (i - j >= window)  # True = masked out
+        _SWA_BAND_MASK_CACHE[key] = mask
+    return mask
+
+
+def _swa_causal_mask(seq_length, device):
+    """Explicit full-causal bool mask [S, S], cached per (seq_length, device).
+
+    Needed by hybrid 'f' layers: mindspeed's get_attention_mask() builds a
+    hardcoded 2048x2048 COMPRESSED causal mask meant for sparse_mode=2. Once a
+    pattern run forces sparse_mode=0 on this layer, that mask is an illegal
+    shape (kernel error 161001 "unsupported atten_mask shape [2048, 2048]"
+    whenever seq_length > 2048) — replace it with an explicit same-size mask.
+    """
+    key = (seq_length, str(device))
+    mask = _SWA_CAUSAL_MASK_CACHE.get(key)
+    if mask is None:
+        i = torch.arange(seq_length, device=device).unsqueeze(-1)
+        j = torch.arange(seq_length, device=device).unsqueeze(0)
+        mask = i < j  # True = masked out (upper triangle = future)
+        _SWA_CAUSAL_MASK_CACHE[key] = mask
+    return mask
 
 
 class CustomDotProductAttentionImpl:
@@ -276,11 +321,31 @@ class CustomDotProductAttentionImpl:
         # ---------------------------------------------------------------------
         # 6) Sliding-window attention (Long context sparsity)
         #    - When window is smaller than sequence, switch to sparse mode
+        #    - Per-layer override: --hybrid-layer-pattern sets hybrid_sliding_window
+        #      on each core attention ('s' -> window size, 'f' -> None). Sentinel
+        #      absence falls back to global --sliding-window behavior (a1-style).
         # ---------------------------------------------------------------------
-        use_sliding_windows = args.sliding_window is not None and seq_length > args.sliding_window
+        hybrid_window = getattr(self, 'hybrid_sliding_window', _HYBRID_WINDOW_UNSET)
+        effective_window = args.sliding_window if hybrid_window is _HYBRID_WINDOW_UNSET else hybrid_window
+        use_sliding_windows = effective_window is not None and seq_length > effective_window
         if use_sliding_windows:
-            args.pre_tockens = args.sliding_window
-            args.sparse_mode = 4
+            # Exact sliding window via an explicit band bool mask + sparse_mode=0
+            # (NOT sparse_mode=4: see _swa_band_mask for why). The band mask
+            # replaces the causal mask on this layer's cache; 'f' layers keep
+            # the causal one, so mixed stacks stay correct without any global
+            # args mutation.
+            self.attention_mask = _swa_band_mask(seq_length, effective_window, query.device)
+            args.pre_tockens = seq_length
+            args.sparse_mode = 0
+        elif hybrid_window is not _HYBRID_WINDOW_UNSET:
+            # Hybrid 'f' layer: full attention. Must BOTH reset the process-wide
+            # args (an earlier 's' layer set sm=0/pre=S) AND swap in an explicit
+            # full-causal [S,S] mask: the cached/global mask may be mindspeed's
+            # compressed 2048x2048 causal mask, which is only legal under
+            # sparse_mode=2 (kernel 161001 otherwise).
+            self.attention_mask = _swa_causal_mask(seq_length, query.device)
+            args.pre_tockens = seq_length
+            args.sparse_mode = 0
 
         # ---------------------------------------------------------------------
         # 7) Build/reshape ALiBi PSE if needed (enforce SBH layout for FA+ALiBi)
@@ -406,6 +471,18 @@ class CustomDotProductAttentionImpl:
                                 f"FlashAttention received unexpectedly long 'actual_seq_len' (length={len(actual_seq_len)}, threshold={ACTUAL_SEQ_LEN_THRESHOLD}). "
                                 f"This may cause the FA operator to terminate abnormally."
                             )
+                    if os.environ.get('MS_FA_DEBUG'):
+                        _m = self.attention_mask
+                        logger.warning(
+                            "FA call layer=%s inst=%s q=%s k=%s n_head=%s order=%s mask=%s masksum=%s rowLast[:6]=%s rowLast[-1026:-1020]=%s aqlen=%s sm=%s pre=%s keep=%s",
+                            self.layer_number, id(self) % 10000, tuple(query.shape), tuple(key.shape), n_head,
+                            args.shape_order,
+                            (tuple(_m.shape), _m.dtype) if _m is not None else None,
+                            int(_m.sum().item()) if _m is not None else -1,
+                            _m[-1, :6].tolist() if _m is not None else None,
+                            _m[-1, -1026:-1020].tolist() if _m is not None else None,
+                            actual_seq_len if not torch.is_tensor(actual_seq_len) else tuple(actual_seq_len.shape),
+                            args.sparse_mode, args.pre_tockens, 1 - self.attention_dropout.p)
                     output, softmax_max, softmax_sum, *_ = torch_npu.npu_fusion_attention(
                         query,
                         key,
