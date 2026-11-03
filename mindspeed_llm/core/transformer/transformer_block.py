@@ -13,6 +13,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
 import types
 from contextlib import nullcontext
 from functools import wraps
@@ -179,6 +180,10 @@ def _transformer_block_build_layers(self):
     args = get_args()
     use_te = args.transformer_impl == "transformer_engine"
     self.attention_layer_type = None
+    # layer_specs is one spec object replicated across layers, so any per-layer
+    # swap below mutates it for ALL later layers; keep a pristine copy of the
+    # attention spec to restore on non-swapped layers.
+    self._pristine_self_attention_spec = None
 
     def build_layer(layer_spec, layer_number):
         global_layer_number = _get_layer_offset(args) + layer_number
@@ -207,14 +212,41 @@ def _transformer_block_build_layers(self):
         elif args.full_attention_interval and self.attention_layer_type == "full_attention":
             layer_spec.submodules.self_attention = full_attention_spec
 
+        # --hybrid-layer-pattern conv layers ('c'): swap the token mixer to the
+        # gated short conv and, for iso-param, give conv layers a larger FFN
+        # (--conv-ffn-hidden-size; conv block is lighter than a GQA block).
+        conv_ffn_override = None
+        if getattr(args, 'hybrid_layer_pattern', None):
+            if self._pristine_self_attention_spec is None:
+                self._pristine_self_attention_spec = copy.deepcopy(layer_spec.submodules.self_attention)
+            if args.hybrid_layer_pattern[global_layer_number - 1] == 'c':
+                from mindspeed_llm.tasks.models.transformer.gated_short_conv_attention import (
+                    gated_short_conv_attention_spec,
+                )
+                layer_spec.submodules.self_attention = gated_short_conv_attention_spec
+                conv_ffn_override = args.conv_ffn_hidden_size
+            else:
+                # restore the attention spec an earlier 'c' layer swapped away
+                layer_spec.submodules.self_attention = self._pristine_self_attention_spec
+
         # For noop layer
         if args.noop_layers and isinstance(args.noop_layers, set) and global_layer_number - 1 in args.noop_layers:
             return NoopTransformerLayer(global_layer_number)
-        layer = build_module(
-            layer_spec,
-            config=self.config,
-            layer_number=layer_number,
-        )
+        try:
+            if conv_ffn_override is not None:
+                # Only this layer's MLP consumes config.ffn_hidden_size at
+                # construction time; restore immediately so later layers (and
+                # anything else reading config) see the global value.
+                ffn_backup = self.config.ffn_hidden_size
+                self.config.ffn_hidden_size = conv_ffn_override
+            layer = build_module(
+                layer_spec,
+                config=self.config,
+                layer_number=layer_number,
+            )
+        finally:
+            if conv_ffn_override is not None:
+                self.config.ffn_hidden_size = ffn_backup
         _apply_hybrid_layer_pattern(layer, global_layer_number)
         return layer
 

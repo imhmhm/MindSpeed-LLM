@@ -1,10 +1,14 @@
 #!/bin/bash
 # s1-v2: 0.2-0.3B dense structure comparison on Ascend 910B (4x NPU, DP=4)
 #
-# Usage:  MODE=<a0|b1_gdn2to1|b2_gdn3to1|a1_swa> [TRAIN_ITERS=...] bash pretrain_s1v2.sh
+# Usage:  MODE=<a0|b1_gdn2to1|b2_gdn3to1|c1_swa5to1|c2_swa3to1|d1_tri|d2_conv_swa|a1_swa> [TRAIN_ITERS=...] bash pretrain_s1v2.sh
 #   a0          dense GQA 16Q/4KV@128 full attention (baseline, v2-attention isomorphic)
 #   b1_gdn2to1  GDN hybrid 2:1  (8 GDN W1024 + 4 gated attn, interval 3, FFN 4288)
 #   b2_gdn3to1  GDN hybrid 3:1  (9 GDN W1024 + 3 gated attn, interval 4, FFN 4288)
+#   c1_swa5to1  [swa x5, full] x2, W1024; 0.2800B == a0 exactly
+#   c2_swa3to1  [swa x3, full] x3 (full at {4,8,12}), W1024; 0.2800B == a0 exactly
+#   d1_tri      [conv x2, swa, full] x3 (LFM3 ratio), conv k7, swa W256, conv-ffn 4480; 0.2808B
+#   d2_conv_swa [conv, swa] x6 (no global attention), conv k7, W256, conv-ffn 4480; 0.2808B
 #   a1_swa      12x SWA-1024 (pure-local extreme; RUN LAST, reference only)
 #
 # Anchor: 12L / hidden 1024 / ffn 4096 / tied embedding / vocab 64512
@@ -22,7 +26,10 @@
 #   d-family (gated short conv) currently has torch-baseline kernels only — its
 #   speed numbers are reference-only until the AscendC/triton-ascend conv lands.
 # c1/c2 use --hybrid-layer-pattern (per-layer sliding window; admission tests in
-# experiments/structure/tests/test_hybrid_swa.py). d needs the conv module: refuse.
+# experiments/structure/tests/test_hybrid_swa.py). d1/d2 additionally use 'c' conv
+# layers + --conv-ffn-hidden-size per-layer iso-param (tests:
+# experiments/structure/tests/test_hybrid_pattern_conv.py); conv kernels are the
+# torch baseline — speed numbers reference-only until the Ascend kernel lands.
 set -e
 source /usr/local/Ascend/cann/set_env.sh 2>/dev/null || true
 
@@ -176,8 +183,30 @@ case $MODE in
         --sliding-window 1024 \
         --hybrid-layer-pattern sssfsssfsssf \
     " ;;
-  d1_tri|d2_conv_swa)
-    echo "MODE=$MODE requires gated short conv module (not yet implemented)"; exit 1 ;;
+  d1_tri)  # [conv x2, swa x1, full x1] x3 (LFM3 13:5:6 scaled), conv k7, swa W256 (LFM3), conv-ffn 4480; 0.2808B
+    GPT_ARGS="
+        --spec mindspeed_llm.tasks.models.spec.qwen3_spec layer_spec \
+        --group-query-attention \
+        --num-query-groups 4 \
+        --kv-channels 128 \
+        --rotary-base 100000 \
+        --sliding-window 256 \
+        --hybrid-layer-pattern ccsfccsfccsf \
+        --conv-kernel-size 7 \
+        --conv-ffn-hidden-size 4480 \
+    " ;;
+  d2_conv_swa)  # [conv, swa] x6, no global attention (LFM2 idea + local window); conv k7, W256, conv-ffn 4480; 0.2808B
+    GPT_ARGS="
+        --spec mindspeed_llm.tasks.models.spec.qwen3_spec layer_spec \
+        --group-query-attention \
+        --num-query-groups 4 \
+        --kv-channels 128 \
+        --rotary-base 100000 \
+        --sliding-window 256 \
+        --hybrid-layer-pattern cscscscscscs \
+        --conv-kernel-size 7 \
+        --conv-ffn-hidden-size 4480 \
+    " ;;
   *) echo "unknown MODE=$MODE"; exit 1 ;;
 esac
 
@@ -207,7 +236,7 @@ OPTIMIZE_ARGS="
 # which fails validate_sharding_integrity at save time (see README known-issue 1).
 # Legacy torch format saves fine and is directly readable by convert_ckpt_v2.
 case $MODE in
-  b1_gdn2to1|b2_gdn3to1) CKPT_FORMAT_ARGS="--ckpt-format torch" ;;
+  b1_gdn2to1|b2_gdn3to1|d1_tri|d2_conv_swa) CKPT_FORMAT_ARGS="--ckpt-format torch" ;;
   *)                     CKPT_FORMAT_ARGS="" ;;
 esac
 

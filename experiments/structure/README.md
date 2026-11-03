@@ -88,3 +88,12 @@ MODE=a0 bash experiments/structure/pretrain_s1v1.sh   # 仅 round-0 复现入口
    `get_attention_mask()` 是硬编码 2048×2048 压缩 mask，仅 sparse_mode=2 下合法。
    准入测试：`experiments/structure/tests/test_hybrid_swa.py`（内核语义/forward 分支/
    布线三级，含 2048 压缩 mask 回归项）。
+
+4. **d 组 conv 层（已实现，torch 基线内核）**：`--hybrid-layer-pattern` 增加 'c'
+   （gated short conv，LFM2/LFM3 语义，与 `conv/gated_short_conv.py` 参考共享权重
+   逐位一致，fp32 1e-5/bf16 2e-3）。'c' 层同时吃 `--conv-ffn-hidden-size` 做 per-layer
+   等参补偿（conv 块 4.20M 轻于 GQA 块 5.24M；d1/d2 用 4480 → 0.2808B +0.30%，
+   param_check.py 核实）。注意：layer_specs 是同一对象复制 N 份，'c' 换层后会泄漏到
+   后续层，build_layer 内已用 pristine spec 恢复（回归项在
+   `tests/test_hybrid_pattern_conv.py` T2）。conv 的 depthwise F.conv1d 是 torch 实现，
+   速度数字仅参考，AscendC/triton-ascend 内核落地后复用同一套测试再比速度。
