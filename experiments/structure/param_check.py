@@ -77,6 +77,7 @@ def main():
     print('Lfm2ShortConv k=7 attn block   4.20M  (in_proj 3H^2 + depthwise conv H*k + out H^2)')
 
     print(three_dim_matrix())
+    print(lfm3_full_cycle_plan())
 
 
 def three_dim_matrix():
@@ -142,8 +143,51 @@ def three_dim_matrix():
     show('c1   10swa+2gqa 5:1 (Gemma2/3)', assemble(0, 10, 2, 0))
     show('c2   9swa+3gqa 3:1', assemble(0, 9, 3, 0))
     show('d1   6c+3s+3f conv_ffn4480', assemble(6, 3, 3, 0, conv_ffn=4480))
-    show('d1t  8c+2s+2f conv_ffn4352', assemble(8, 2, 2, 0, conv_ffn=4352))
+    # d1t: LFM3-faithful 12L = exact first half of LFM3-1.7B's 24-layer
+    # layer_types string ccfcscfcscfcscfcscfcscfc (HF config, verified 11-04).
+    show('d1t  7c+2s+3f lfm3half conv_ffn4480', assemble(7, 2, 3, 0, conv_ffn=4480))
     show('d2   6c+6s no-global (LFM2)', assemble(6, 6, 0, 0, conv_ffn=4480))
+    return '\n'.join(lines)
+
+
+def lfm3_full_cycle_plan():
+    """Plan B: LFM3 完整周期复刻需要 14 层（cc + [(fc)(sc)]×3 = ccfcscfcscfcsc，
+    8c+3f+3s，比例 57/21/21 vs LFM3-24L 的 54/25/21）。14 层默认 ffn 4096 超档
+    （~0.307B），用 ffn 降维对回 0.28B：conv 层与 attn 层可同宽或差宽。
+    参数由 three_dim_matrix 的同一 block assembler 精确计算（非手算）。"""
+    from transformers import Lfm2Config
+    from transformers.models.lfm2.modeling_lfm2 import Lfm2ShortConv
+
+    m = qwen3_model(12, 4096)
+    np_ = {k: p.numel() for k, p in m.named_parameters()}
+    def lsum(d, prefix):
+        return sum(v for k, v in d.items() if k.startswith(prefix))
+    attn_gqa = lsum(np_, 'model.layers.0.self_attn.')
+    mlp4096 = lsum(np_, 'model.layers.0.mlp.')
+    norms = lsum(np_, 'model.layers.0.') - attn_gqa - mlp4096
+    emb = np_['model.embed_tokens.weight']
+    final_norm = np_['model.norm.weight']
+
+    cfg = Lfm2Config(hidden_size=H, conv_L_cache=7, conv_bias=False)
+    with torch.device('meta'):
+        attn_conv7 = sum(p.numel() for p in Lfm2ShortConv(cfg, 0).parameters())
+
+    def mlp_of(ffn):
+        return mlp4096 + 3 * H * (ffn - 4096)
+
+    a0 = sum(np_.values())
+    def total14(conv_ffn, attn_ffn):
+        return (emb + final_norm
+                + 8 * (attn_conv7 + mlp_of(conv_ffn) + norms)
+                + 6 * (attn_gqa + mlp_of(attn_ffn) + norms))
+
+    lines = ['\n=== plan B: 14L full LFM3 cycle ccfcscfcscfcsc (8c+3f+3s) ffn-downsizing ===']
+    show = lambda tag, t: lines.append(f'{tag:44s} {t/1e9:.4f}B  drift {100*(t-a0)/a0:+.3f}%')
+    show('14L ffn4096/4096 (no compensation)', total14(4096, 4096))
+    show('14L ffn3456/3456 uniform', total14(3456, 3456))
+    show('14L ffn3584/3584 uniform', total14(3584, 3584))
+    show('14L ffn3840/2944 conv-compensated', total14(3840, 2944))
+    show('14L ffn3712/3136 conv-compensated', total14(3712, 3136))
     return '\n'.join(lines)
 
 

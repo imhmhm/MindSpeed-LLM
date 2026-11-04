@@ -1,13 +1,15 @@
 #!/bin/bash
 # s1-v2: 0.2-0.3B dense structure comparison on Ascend 910B (4x NPU, DP=4)
 #
-# Usage:  MODE=<a0|b1_gdn2to1|b2_gdn3to1|c1_swa5to1|c2_swa3to1|d1_tri|d2_conv_swa|a1_swa> [TRAIN_ITERS=...] bash pretrain_s1v2.sh
+# Usage:  MODE=<a0|b1_gdn2to1|b2_gdn3to1|c1_swa5to1|c2_swa3to1|d1_tri|d1t|d2_conv_swa|a1_swa> [TRAIN_ITERS=...] bash pretrain_s1v2.sh
 #   a0          dense GQA 16Q/4KV@128 full attention (baseline, v2-attention isomorphic)
 #   b1_gdn2to1  GDN hybrid 2:1  (8 GDN W1024 + 4 gated attn, interval 3, FFN 4288)
 #   b2_gdn3to1  GDN hybrid 3:1  (9 GDN W1024 + 3 gated attn, interval 4, FFN 4288)
 #   c1_swa5to1  [swa x5, full] x2, W1024; 0.2800B == a0 exactly
 #   c2_swa3to1  [swa x3, full] x3 (full at {4,8,12}), W1024; 0.2800B == a0 exactly
-#   d1_tri      [conv x2, swa, full] x3 (LFM3 ratio), conv k7, swa W256, conv-ffn 4480; 0.2808B
+#   d1_tri      [conv x2, swa, full] x3 (blocky tri-hybrid), conv k7, swa W256, conv-ffn 4480; 0.2808B
+#   d1t         LFM3-faithful 12L: exact first half of LFM3-1.7B layer_types
+#               ccfcscfcscfc (7c+3f+2s, attention never adjacent); conv-ffn 4480; 0.2810B
 #   d2_conv_swa [conv, swa] x6 (no global attention), conv k7, W256, conv-ffn 4480; 0.2808B
 #   a1_swa      12x SWA-1024 (pure-local extreme; RUN LAST, reference only)
 #
@@ -195,6 +197,20 @@ case $MODE in
         --conv-kernel-size 7 \
         --conv-ffn-hidden-size 4480 \
     " ;;
+  d1t)  # LFM3-faithful 12L = exact first half of LFM3-1.7B layer_types
+        # ccfcscfcscfc (7 conv k7 + 3 full + 2 swa W256, attention never adjacent);
+        # conv-ffn 4480 (same as d1); 0.2810B +0.35%
+    GPT_ARGS="
+        --spec mindspeed_llm.tasks.models.spec.qwen3_spec layer_spec \
+        --group-query-attention \
+        --num-query-groups 4 \
+        --kv-channels 128 \
+        --rotary-base 100000 \
+        --sliding-window 256 \
+        --hybrid-layer-pattern ccfcscfcscfc \
+        --conv-kernel-size 7 \
+        --conv-ffn-hidden-size 4480 \
+    " ;;
   d2_conv_swa)  # [conv, swa] x6, no global attention (LFM2 idea + local window); conv k7, W256, conv-ffn 4480; 0.2808B
     GPT_ARGS="
         --spec mindspeed_llm.tasks.models.spec.qwen3_spec layer_spec \
@@ -236,7 +252,7 @@ OPTIMIZE_ARGS="
 # which fails validate_sharding_integrity at save time (see README known-issue 1).
 # Legacy torch format saves fine and is directly readable by convert_ckpt_v2.
 case $MODE in
-  b1_gdn2to1|b2_gdn3to1|d1_tri|d2_conv_swa) CKPT_FORMAT_ARGS="--ckpt-format torch" ;;
+  b1_gdn2to1|b2_gdn3to1|d1_tri|d1t|d2_conv_swa) CKPT_FORMAT_ARGS="--ckpt-format torch" ;;
   *)                     CKPT_FORMAT_ARGS="" ;;
 esac
 

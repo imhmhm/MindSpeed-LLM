@@ -53,6 +53,7 @@ H, K = 1024, 7          # production dims (d-group: h1024, conv k7)
 SEQ, B = 256, 2
 MINI_H, MINI_FFN, MINI_CONV_FFN = 128, 512, 640  # wiring-test dims
 D1_PATTERN = "ccsfccsfccsf"  # d1: [conv x2, swa, full] x3
+D1T_PATTERN = "ccfcscfcscfc"  # d1t: LFM3-1.7B layer_types exact first half (7c+3f+2s)
 
 
 class _Args:
@@ -209,6 +210,7 @@ def t3_feature_validation():
                                conv_kernel_size=k)
 
     feat.validate_args(ns(D1_PATTERN, conv_ffn=4480, window=256))          # ok
+    feat.validate_args(ns(D1T_PATTERN, conv_ffn=4480, window=256))        # d1t (LFM3 first half) ok
     feat.validate_args(ns("cscscscscscs", conv_ffn=4480, window=256))     # d2 ok
     feat.validate_args(ns(None))                                          # disabled ok
 
@@ -225,7 +227,7 @@ def t3_feature_validation():
                              f"w={bad.sliding_window}, k={bad.conv_kernel_size}) was accepted")
         except AssertionError:
             pass
-    print("T3 feature validation PASS (d1/d2 accepted; 5 bad configs rejected)")
+    print("T3 feature validation PASS (d1/d1t/d2 accepted; 5 bad configs rejected)")
 
 
 if __name__ == "__main__":
