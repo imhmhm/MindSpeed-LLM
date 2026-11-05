@@ -306,7 +306,7 @@ MODEL_PARALLEL_ARGS="
 "
 
 OUTPUT_ARGS="
-    --log-interval 10 \
+    --log-interval ${LOG_INTERVAL:-10} \
     --save-interval ${SAVE_INTERVAL} \
     --eval-interval ${EVAL_INTERVAL} \
     --eval-iters ${EVAL_ITERS} \
