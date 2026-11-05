@@ -10,8 +10,15 @@
 #   d1_tri      [conv x2, swa, full] x3 (blocky tri-hybrid), conv k7, swa W256, conv-ffn 4480; 0.2808B
 #   d1t         LFM3-faithful 12L: exact first half of LFM3-1.7B layer_types
 #               ccfcscfcscfc (7c+3f+2s, attention never adjacent); conv-ffn 4480; 0.2810B
+#   d1_14l      LFM3 full-cycle replica 14L: cc + [(fc)(sc)]x3 = ccfcscfcscfcsc
+#               (8c+3f+3s, ratio 57/21/21 ~ LFM3 54/25/21); UNIFORM ffn 3456 (27x128); 0.2798B
 #   d2_conv_swa [conv, swa] x6 (no global attention), conv k7, W256, conv-ffn 4480; 0.2808B
 #   a1_swa      12x SWA-1024 (pure-local extreme; RUN LAST, reference only)
+#
+# Experiment-variant knobs (lr/optimizer sweeps): LR / MIN_LR / LR_WARMUP / TRAIN_ITERS
+# are env vars; RUN_SUFFIX appends to the run dir (e.g. RUN_SUFFIX=_lr6e4_4k) so sweeps
+# never overwrite the anchor run; OPT_EXTRA injects extra optimizer args
+# (e.g. OPT_EXTRA="--optimizer muon" — MindSpeed backport, bf16 + distributed-optimizer OK).
 #
 # Anchor: 12L / hidden 1024 / ffn 4096 / tied embedding / vocab 64512
 #   a0 = a1 = 0.2800B; b1 = 0.2799B (-0.04%), b2 = 0.2818B (+0.63%) with FFN=4288
@@ -43,7 +50,8 @@ MODE=${MODE:-a0}
 NPUS_PER_NODE=${NPUS_PER_NODE:-4}
 MASTER_PORT=${MASTER_PORT:-60317}
 RUN_ROOT=${RUN_ROOT:-$HOME/work/dataset/huashan_zhh_wulan_turbo/structure/runs}
-RUN_DIR=$RUN_ROOT/s1v2_${MODE}
+RUN_SUFFIX=${RUN_SUFFIX:-}          # distinguishes lr/optimizer sweep variants
+RUN_DIR=$RUN_ROOT/s1v2_${MODE}${RUN_SUFFIX}
 DATA_CACHE=${DATA_CACHE:-$RUN_ROOT/data_cache}
 
 TRAIN_ITERS=${TRAIN_ITERS:-20400}          # 20400 * 98304 tokens ~= 2.0B (round 1)
@@ -76,6 +84,7 @@ DISTRIBUTED_ARGS="--nproc_per_node $NPUS_PER_NODE --nnodes 1 --node_rank 0 --mas
 # script-verified b1 -0.04% / b2 +0.63% vs a0 (param_check.py). a-groups keep 4096.
 case $MODE in
   b1_gdn2to1|b2_gdn3to1) FFN=${FFN:-4288} ;;
+  d1_14l)                FFN=${FFN:-3456} ;;  # uniform 128-aligned downsize keeps 14L in band
   *)                     FFN=${FFN:-4096} ;;
 esac
 
@@ -211,6 +220,21 @@ case $MODE in
         --conv-kernel-size 7 \
         --conv-ffn-hidden-size 4480 \
     " ;;
+  d1_14l)  # LFM3 FULL-CYCLE replica: cc + [(f c)(s c)]x3 = ccfcscfcscfcsc
+           # 14L 8c+3f+3s (57/21/21 ~ LFM3 54/25/21); UNIFORM ffn 3456 (27x128, 128-aligned);
+           # 0.2798B -0.07% (param_check lfm3_full_cycle_plan). Overrides --num-layers 14.
+    GPT_ARGS="
+        --spec mindspeed_llm.tasks.models.spec.qwen3_spec layer_spec \
+        --group-query-attention \
+        --num-query-groups 4 \
+        --kv-channels 128 \
+        --rotary-base 100000 \
+        --num-layers 14 \
+        --sliding-window 256 \
+        --hybrid-layer-pattern ccfcscfcscfcsc \
+        --conv-kernel-size 7 \
+        --conv-ffn-hidden-size 3456 \
+    " ;;
   d2_conv_swa)  # [conv, swa] x6, no global attention (LFM2 idea + local window); conv k7, W256, conv-ffn 4480; 0.2808B
     GPT_ARGS="
         --spec mindspeed_llm.tasks.models.spec.qwen3_spec layer_spec \
@@ -252,7 +276,7 @@ OPTIMIZE_ARGS="
 # which fails validate_sharding_integrity at save time (see README known-issue 1).
 # Legacy torch format saves fine and is directly readable by convert_ckpt_v2.
 case $MODE in
-  b1_gdn2to1|b2_gdn3to1|d1_tri|d1t|d2_conv_swa) CKPT_FORMAT_ARGS="--ckpt-format torch" ;;
+  b1_gdn2to1|b2_gdn3to1|d1_tri|d1t|d1_14l|d2_conv_swa) CKPT_FORMAT_ARGS="--ckpt-format torch" ;;
   *)                     CKPT_FORMAT_ARGS="" ;;
 esac
 
@@ -301,6 +325,7 @@ torchrun $DISTRIBUTED_ARGS pretrain_gpt.py \
     $TRAIN_ARGS \
     $MODEL_PARALLEL_ARGS \
     $OPTIMIZE_ARGS \
+    ${OPT_EXTRA:-} \
     $OUTPUT_ARGS \
     $CKPT_FORMAT_ARGS \
     --save $RUN_DIR/ckpt \
