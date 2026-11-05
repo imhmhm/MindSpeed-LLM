@@ -40,6 +40,7 @@ python wisemlops/launch.py \
     mount_dataset_ml_data=$ML_DATA_HOME/ml_data \
     data_prefixes_and_weights="$DATA_MIX" \
     copy_data_to_cache=false \
+    data-cache-path=$HOME/work/dataset/huashan_zhh_wulan_turbo/structure/runs/data_cache \
     train-iters=$ITERS \
     lr-warmup-iters=1 \
     log-interval=1 \

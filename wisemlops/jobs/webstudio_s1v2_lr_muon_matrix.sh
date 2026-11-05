@@ -77,6 +77,7 @@ for entry in "${ARMS[@]}"; do
       mount_dataset_ml_data=$ML_DATA_HOME \
       data_prefixes_and_weights="$DATA_MIX" \
       copy_data_to_cache=false \
+      data-cache-path=$RUN_ROOT/data_cache \
       train-iters=$ITERS \
       lr-warmup-iters=$WARMUP \
       eval-interval=$EVAL_EVERY \
