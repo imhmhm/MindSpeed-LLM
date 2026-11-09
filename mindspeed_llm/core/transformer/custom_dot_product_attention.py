@@ -34,36 +34,46 @@ ACTUAL_SEQ_LEN_THRESHOLD = 2048
 # --hybrid-layer-pattern) -> fall back to global --sliding-window behavior.
 _HYBRID_WINDOW_UNSET = object()
 
-# Shared exact sliding-window band masks, keyed by (seq_length, window, device).
-# Visible(causal) = i >= j and i - j < window; True in the mask = masked out.
-# npu_fusion_attention cannot express this natively: sparse_mode=4 errors out
-# with an explicit mask at seq 4096 on this CANN and silently computes FULL
-# BIDIRECTIONAL attention with mask=None (future-token leak; verified against
-# manual references in experiments/structure/tests/test_hybrid_swa.py). The
-# explicit band bool mask + sparse_mode=0 is exact to the bf16 noise floor.
-_SWA_BAND_MASK_CACHE = {}
+# Shared compressed causal mask for the parametric FA sparse modes, cached per
+# device. 2048x2048 bool, True above the diagonal = masked out — the same
+# tensor mindspeed's get_attention_mask() serves for causal datasets.
+#
+# sparse_mode=4 ("compressed band") semantics on this CANN, verified against
+# manual fp32 references (experiments/structure/tests/test_hybrid_swa.py T1):
+#   - pre_tockens/next_tockens define a per-row band [i-pre, i+next]; with
+#     next=0, pre=W the band IS the exact causal sliding window.
+#   - the compressed mask's CONTENT is ignored under sm4 — it is a format
+#     ticket only (pre=next=65536 with this same triangle computes BIDIRECTIONAL
+#     per segment, not causal; the window comes from the params, never the
+#     triangle).
+#   - mask=None silently computes FULL BIDIRECTIONAL (future-token leak; the
+#     bug that invalidated the s1-v1 a1_swa run).
+#   - an explicit full [S,S] mask is REJECTED under sm4 (kernel tiling limit),
+#     so the parametric route is the only sm4 route.
+# Measured @ S=32768, W=256, fwd+bwd: sm4+compressed 8.6 ms vs sm0+explicit
+# [S,S] band mask 96.3 ms (11x — the kernel skips blocks analytically, O(S*W)
+# instead of O(S^2)); mask memory 4 MiB flat vs 1 GiB per (S, W).
+_SWA_COMPRESSED_MASK_CACHE = {}
 _SWA_CAUSAL_MASK_CACHE = {}
 
 
-def _swa_band_mask(seq_length, window, device):
-    key = (seq_length, window, str(device))
-    mask = _SWA_BAND_MASK_CACHE.get(key)
+def _swa_compressed_mask(device):
+    key = str(device)
+    mask = _SWA_COMPRESSED_MASK_CACHE.get(key)
     if mask is None:
-        i = torch.arange(seq_length, device=device).unsqueeze(-1)
-        j = torch.arange(seq_length, device=device).unsqueeze(0)
-        mask = (i < j) | (i - j >= window)  # True = masked out
-        _SWA_BAND_MASK_CACHE[key] = mask
+        mask = torch.triu(torch.ones(2048, 2048, dtype=torch.bool, device=device), 1)
+        _SWA_COMPRESSED_MASK_CACHE[key] = mask
     return mask
 
 
 def _swa_causal_mask(seq_length, device):
     """Explicit full-causal bool mask [S, S], cached per (seq_length, device).
 
-    Needed by hybrid 'f' layers: mindspeed's get_attention_mask() builds a
-    hardcoded 2048x2048 COMPRESSED causal mask meant for sparse_mode=2. Once a
-    pattern run forces sparse_mode=0 on this layer, that mask is an illegal
-    shape (kernel error 161001 "unsupported atten_mask shape [2048, 2048]"
-    whenever seq_length > 2048) — replace it with an explicit same-size mask.
+    Needed only by the ALiBi path below: ALiBi forces sparse_mode=0, which
+    accepts an explicit [S,S] mask but rejects the compressed 2048x2048
+    ticket at seq_length > 2048 (kernel 161001 "unsupported atten_mask shape
+    [2048, 2048]"). Hybrid s/f layers no longer use this (they run parametric
+    sparse modes against the compressed mask).
     """
     key = (seq_length, str(device))
     mask = _SWA_CAUSAL_MASK_CACHE.get(key)
@@ -329,29 +339,46 @@ class CustomDotProductAttentionImpl:
         effective_window = args.sliding_window if hybrid_window is _HYBRID_WINDOW_UNSET else hybrid_window
         use_sliding_windows = effective_window is not None and seq_length > effective_window
         if use_sliding_windows:
-            # Exact sliding window via an explicit band bool mask + sparse_mode=0
-            # (NOT sparse_mode=4: see _swa_band_mask for why). The band mask
-            # replaces the causal mask on this layer's cache; 'f' layers keep
-            # the causal one, so mixed stacks stay correct without any global
-            # args mutation.
-            self.attention_mask = _swa_band_mask(seq_length, effective_window, query.device)
-            args.pre_tockens = seq_length
-            args.sparse_mode = 0
+            # Exact sliding window via the parametric band: sparse_mode=4 with
+            # pre=window/next=0 + the compressed mask (a format ticket — see
+            # _swa_compressed_mask). 11x faster than the old explicit [S,S]
+            # band-mask route at 32K/W=256: the kernel skips blocks
+            # analytically instead of reading a full [S,S] mask.
+            self.attention_mask = _swa_compressed_mask(query.device)
+            args.pre_tockens = effective_window
+            args.next_tockens = 0
+            args.sparse_mode = 4
         elif hybrid_window is not _HYBRID_WINDOW_UNSET:
-            # Hybrid 'f' layer: full attention. Must BOTH reset the process-wide
-            # args (an earlier 's' layer set sm=0/pre=S) AND swap in an explicit
-            # full-causal [S,S] mask: the cached/global mask may be mindspeed's
-            # compressed 2048x2048 causal mask, which is only legal under
-            # sparse_mode=2 (kernel 161001 otherwise).
-            self.attention_mask = _swa_causal_mask(seq_length, query.device)
-            args.pre_tockens = seq_length
-            args.sparse_mode = 0
+            # Hybrid 'f' layer: full attention via the legacy sm=2 + compressed
+            # causal mask (bitwise-identical fwd to the old sm0+explicit [S,S]
+            # route; drops its 1 GiB-per-(S,) mask at 32K). Also re-pins the
+            # process-global args an earlier 's' layer left at sm=4/pre=W.
+            self.attention_mask = _swa_compressed_mask(query.device)
+            args.pre_tockens = 65536
+            args.next_tockens = 0
+            args.sparse_mode = 2
+        elif getattr(args, 'hybrid_layer_pattern', None) and args.shape_order != 'TND':
+            # Legacy attention layer inside a hybrid stack (no per-layer window
+            # attr): an earlier 's' layer mutated the process-global sm/pre.
+            # Inheriting sm=4+pre=W would silently WINDOW this layer — pin the
+            # legacy causal contract instead. (The TND path sets its own
+            # sparse_mode in section 4; never touch it here.)
+            self.attention_mask = _swa_compressed_mask(query.device)
+            args.pre_tockens = 65536
+            args.next_tockens = 0
+            args.sparse_mode = 2
 
         # ---------------------------------------------------------------------
         # 7) Build/reshape ALiBi PSE if needed (enforce SBH layout for FA+ALiBi)
         #    - PSE is scaled by beta and optionally by norm_factor (no KV cache)
         # ---------------------------------------------------------------------
         pse = None
+        if self.alibi is not None:
+            # ALiBi forces sparse_mode=0 below, which rejects the compressed
+            # 2048 ticket at seq_length > 2048 (kernel 161001): swap in an
+            # explicit [S,S] causal mask for this route.
+            if self.attention_mask is None or self.attention_mask.shape[0] != seq_length:
+                self.attention_mask = _swa_causal_mask(seq_length, query.device)
         size_record = key.shape
         if self.alibi is not None and (self.alibi.output_size != size_record) and pse is None:
             if args.shape_order != 'SBH':

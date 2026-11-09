@@ -5,16 +5,27 @@ Kernel semantics established empirically on 910B (S=4096, GQA 16:4 @128, bf16,
 manual fp32 references):
   - sparse_mode=0 + explicit causal bool mask == full causal (noise floor)
   - sparse_mode=0 + explicit BAND bool mask (visible = causal AND i-j<W)
-    == exact sliding window (noise floor). This is the production route.
+    == exact sliding window (noise floor)
+  - sparse_mode=4 + pre=W/next=0 + COMPRESSED 2048 mask == exact sliding
+    window — the production route (11x faster than the explicit band mask at
+    32K/W=256: the kernel skips blocks analytically, O(S*W) vs O(S^2)). The
+    compressed mask's CONTENT is a format ticket only; the window comes from
+    the pre/next band params.
+  - sparse_mode=2 + compressed mask == full causal ('f'-layer route; pre/next
+    are inert under sm2).
   - sparse_mode=4 + explicit mask at S=4096 RAISES (kernel tiling limit).
   - sparse_mode=4 + mask=None silently computes FULL BIDIRECTIONAL attention
     (future-token leak; the bug that invalidated the s1-v1 a1_swa run).
 
-  T1  kernel semantics : pin all four behaviors above.
+  T1  kernel semantics : pin ALL of the above — a CANN upgrade that changes
+                         sm4 band semantics must trip these asserts.
   T2  real forward path : CustomDotProductAttentionImpl.forward with seeded
                          global args + spy FA wrapper — 's' layers must feed
-                         the band mask + (pre=S, sm=0); 'f' layers keep the
-                         causal mask; legacy no-pattern runs untouched.
+                         (sm=4, pre=W, next=0) + compressed mask; 'f' layers
+                         (sm=2, pre=65536); a legacy layer inside a hybrid
+                         stack must get its causal contract re-pinned (an
+                         earlier 's' layer mutated the process-global args);
+                         legacy no-pattern runs untouched.
   T3  pattern wiring   : --hybrid-layer-pattern index -> per-layer attr.
 
 Run on NPU:  python experiments/structure/tests/test_hybrid_swa.py
@@ -71,6 +82,11 @@ def manual_ref(q, k, v, window=None):
 NOISE = 2e-3  # bf16 kernel noise floor (measured 6.2e-4 on causal baseline)
 
 
+def compressed_mask(device):
+    """The 2048x2048 compressed causal triangle (True above diagonal = masked)."""
+    return torch.triu(torch.ones(2048, 2048, device=device, dtype=torch.bool), 1)
+
+
 def t1_kernel_semantics(device):
     q, k, v = make_qkv()
     sbh = lambda t: t.reshape(S, B, -1)
@@ -78,6 +94,7 @@ def t1_kernel_semantics(device):
     i = torch.arange(S, device=device).unsqueeze(-1)
     j = torch.arange(S, device=device).unsqueeze(0)
     band = cm | (i - j >= W)  # True = masked out
+    comp = compressed_mask(device)
 
     def fa(mask, pre, sm):
         return torch_npu.npu_fusion_attention(
@@ -88,16 +105,26 @@ def t1_kernel_semantics(device):
 
     # (i) causal + sm0 == full causal
     assert torch.allclose(fa(cm, S, 0).float(), manual_ref(q, k, v), atol=NOISE), "T1 causal+sm0 broken"
-    # (ii) band + sm0 == exact window
+    # (ii) band + sm0 == exact window (reference route for the checks below)
     assert torch.allclose(fa(band, S, 0).float(), manual_ref(q, k, v, window=W), atol=NOISE), \
         "T1 band+sm0 != exact sliding window"
-    # (iii) sm4 + explicit mask raises at S=4096 (kernel tiling limit)
+    # (iii) PRODUCTION 's' route: sm4 + compressed + pre=W == exact window
+    assert torch.allclose(fa(comp, W, 4).float(), manual_ref(q, k, v, window=W), atol=NOISE), \
+        "T1 sm4+compressed+pre=W != exact sliding window (sm4 band semantics changed — re-check kernel!)"
+    # (iv) PRODUCTION 'f' route: sm2 + compressed == full causal
+    assert torch.allclose(fa(comp, 65536, 2).float(), manual_ref(q, k, v), atol=NOISE), \
+        "T1 sm2+compressed != full causal"
+    # (v) the sm4 window comes from pre, NEVER the compressed triangle content:
+    #     pre=65536 (band = causal) with the SAME triangle must be full causal
+    assert torch.allclose(fa(comp, 65536, 4).float(), manual_ref(q, k, v), atol=NOISE), \
+        "T1 sm4+compressed+pre=65536 != full causal (sm4 started consuming the triangle?)"
+    # (vi) sm4 + explicit mask raises at S=4096 (kernel tiling limit)
     try:
         fa(cm, W, 4)
         raise SystemExit("T1 FAIL: sm4 + explicit mask did not raise at S=4096")
     except RuntimeError:
         pass
-    # (iv) sm4 + mask=None == FULL BIDIRECTIONAL (the leak)
+    # (vii) sm4 + mask=None == FULL BIDIRECTIONAL (the leak)
     o = fa(None, W, 4)
     qf = q.float().permute(1, 2, 0, 3)
     kf = k.float().permute(1, 2, 0, 3).repeat_interleave(H // HKV, 1)
@@ -105,7 +132,7 @@ def t1_kernel_semantics(device):
     bidir = torch.softmax(torch.matmul(qf, kf.transpose(-1, -2)) * D ** -0.5, -1) @ vf
     assert torch.allclose(o.float(), bidir.permute(2, 0, 1, 3), atol=NOISE), \
         "T1 sm4+mask=None is no longer full-bidirectional (re-check kernel!)"
-    print("T1 kernel semantics PASS (causal/band exact; sm4 raises w/ mask, leaks bidir w/o)")
+    print("T1 kernel semantics PASS (sm0 exact; sm4+compressed=band window; sm2+compressed=causal; sm4 traps pinned)")
 
 
 def t2_forward_branch(device):
@@ -115,6 +142,7 @@ def t2_forward_branch(device):
 
     q, k, v = make_qkv(seed=11)
     cm = causal_mask(device)
+    comp = compressed_mask(device)
     ref_full = manual_ref(q, k, v)
     ref_win = manual_ref(q, k, v, window=W)
 
@@ -141,6 +169,7 @@ def t2_forward_branch(device):
 
     def spy_fa(query, key, value, n_head, order, **kw):
         captured["pre_tockens"] = kw["pre_tockens"]
+        captured["next_tockens"] = kw["next_tockens"]
         captured["sparse_mode"] = kw["sparse_mode"]
         return real_fa(query, key, value, n_head, order, **kw)
 
@@ -154,39 +183,50 @@ def t2_forward_branch(device):
             f"(a) legacy defaults changed: {captured}"
         assert torch.allclose(out, ref_full, atol=NOISE), "(a) not full causal"
 
-        # (b) legacy a1 (global window, no pattern): band-mask route now — must
-        #     be EXACT windowed causal (the sm4 path used to leak bidirectionally)
+        # (b) legacy a1 (global window, no pattern): parametric sm4 band route —
+        #     (sm=4, pre=W, next=0) + compressed mask, exact windowed causal
         args.sliding_window = W
         core.attention_mask = None
         out = core.forward(q, k, v, attention_mask=cm).reshape(S, B, H, D).float()
-        assert captured["sparse_mode"] == 0 and captured["pre_tockens"] == S, \
-            f"(b) windowed layer must run (pre=S, sm=0) band-mask path: {captured}"
+        assert (captured["sparse_mode"], captured["pre_tockens"], captured["next_tockens"]) == (4, W, 0), \
+            f"(b) windowed layer must run (sm=4, pre=W, next=0): {captured}"
         assert torch.allclose(out, ref_win, atol=NOISE), "(b) not exact windowed causal"
 
-        # (c) hybrid 's' layer: per-layer attr drives the same band-mask route
+        # (c) hybrid 's' layer: per-layer attr drives the same parametric route
         core.hybrid_sliding_window = W
         core.attention_mask = None
         out_s = core.forward(q, k, v, attention_mask=cm).reshape(S, B, H, D).float()
-        assert captured["sparse_mode"] == 0 and captured["pre_tockens"] == S, \
+        assert (captured["sparse_mode"], captured["pre_tockens"], captured["next_tockens"]) == (4, W, 0), \
             f"(c) 's' layer override failed: {captured}"
         assert torch.allclose(out_s, ref_win, atol=NOISE), "(c) not exact windowed causal"
 
-        # (d) hybrid 'f' layer right after (c): must remain FULL causal even when
-        #     the cached/global mask is mindspeed's compressed 2048x2048 causal
-        #     mask (legal only under sparse_mode=2). Forward must swap in the
-        #     explicit [S,S] causal mask — passing the compressed one through
-        #     with sm=0 is the kernel-161001 regression.
+        # (d) hybrid 'f' layer right after (c): legacy sm2 + compressed causal —
+        #     full causal even though (c) left the process-global args at sm4/pre=W
         core.hybrid_sliding_window = None
-        compressed = torch.triu(torch.ones(2048, 2048, device=device, dtype=torch.bool), 1)
-        core.attention_mask = compressed
-        out_f = core.forward(q, k, v, attention_mask=compressed).reshape(S, B, H, D).float()
-        assert captured["sparse_mode"] == 0 and captured["pre_tockens"] == S, \
-            f"(d) 'f' layer must run (pre=S, sm=0): {captured}"
+        core.attention_mask = comp
+        out_f = core.forward(q, k, v, attention_mask=comp).reshape(S, B, H, D).float()
+        assert (captured["sparse_mode"], captured["pre_tockens"], captured["next_tockens"]) == (2, 65536, 0), \
+            f"(d) 'f' layer must run (sm=2, pre=65536, next=0): {captured}"
         assert torch.allclose(out_f, ref_full, atol=NOISE), "(d) 'f' layer not full-causal"
+
+        # (e) legacy attention layer INSIDE a hybrid stack: no per-layer window
+        #     attr, and an earlier 's' layer left the process globals at
+        #     sm=4/pre=W — forward must re-pin the causal contract (sm=2,
+        #     pre=65536) instead of silently windowing this layer.
+        del core.hybrid_sliding_window  # sentinel-absent again = legacy layer
+        args.sliding_window = None      # window comes only from the pattern
+        args.hybrid_layer_pattern = "ccfcscfcscfcsc"
+        args.sparse_mode, args.pre_tockens, args.next_tockens = 4, W, 0  # as (c) left them
+        core.attention_mask = None
+        out_e = core.forward(q, k, v, attention_mask=comp).reshape(S, B, H, D).float()
+        assert (captured["sparse_mode"], captured["pre_tockens"], captured["next_tockens"]) == (2, 65536, 0), \
+            f"(e) legacy-in-hybrid must be re-pinned to (sm=2, pre=65536, next=0): {captured}"
+        assert torch.allclose(out_e, ref_full, atol=NOISE), "(e) not full causal"
     finally:
         torch_npu.npu_fusion_attention = real_fa
         args.sliding_window = None
-    print("T2 forward branch PASS (legacy untouched / global-window band / 's' override / 'f' full)")
+        args.hybrid_layer_pattern = None
+    print("T2 forward branch PASS (legacy untouched / sm4 band / 's' override / 'f' sm2 / legacy-in-hybrid re-pinned)")
 
 
 def t3_pattern_wiring():
@@ -198,7 +238,7 @@ def t3_pattern_wiring():
         return SimpleNamespace(self_attention=SimpleNamespace(core_attention=core)), core
 
     for pattern, expect_full in [("sssssfsssssf", {5, 11}),    # c1: [s x5, f] x2
-                                 ("sssfsssfsssf", {3, 7, 11})]:  # c2: [s,s,s,f] x3
+                                 ("sssfsssfsssf", {3, 7, 11})]:  # c2: [s,s,s,f] x2 + s,s,s,f
         set_global_args(SimpleNamespace(hybrid_layer_pattern=pattern, sliding_window=1024))
         windows = []
         for idx in range(1, len(pattern) + 1):
