@@ -1,0 +1,123 @@
+## s1-v2 structure experiment: d1_14l (LFM3 full-cycle 14L tri-hybrid) pretrain config.
+## Phase-1 winner @20400 iters adam@3e-4: val 2.3961. Args copied verbatim from
+## experiments/structure/pretrain_s1v2.sh MODE=d1_14l (param_check 279,796,224).
+## Long-seq throughput jobs override seq-length/max-position-embeddings + parallel
+## scheme (context-parallel-size/algo, tensor-model-parallel-size) from the job shell.
+entry: pretrain_gpt.py
+model_name: ailab_slm_0_5b
+load_name: ""
+load_iter: ""
+dataset_name: ""
+data_prefixes_and_weights: []
+tokenizer_tag: ailab_slm
+is_pretrain_data: true
+is_pack_varlen_data: false
+
+huashan_obs_mtp_task: ""
+huashan_obs_ml_data: ""
+
+mount_dataset_mtp_task: ""
+mount_dataset_ml_data: ""
+
+copy_data_to_cache: false
+
+enable_tensorboard: true
+enable_swanlab: false
+
+sync_ckpt:
+  enable: false
+
+mcore2hf_after_training:
+  iters: []
+
+## ============ mindspeed-llm training args ============
+## ---- structure: d1_14l = ccfcscfcscfcsc (8c+3f+3s, 57/21/21) ----
+spec: [mindspeed_llm.tasks.models.spec.qwen3_spec, layer_spec]
+group-query-attention: true
+num-query-groups: 4
+num-attention-heads: 16
+kv-channels: 128
+num-layers: 14
+hidden-size: 1024
+ffn-hidden-size: 3456
+sliding-window: 256
+hybrid-layer-pattern: ccfcscfcscfcsc
+conv-kernel-size: 7
+conv-ffn-hidden-size: 3456
+
+## ---- optimizer (anchor: AdamW; sweeps override optimizer=/lr=/min-lr=) ----
+optimizer: adam
+adam-beta1: 0.9
+adam-beta2: 0.95
+weight-decay: "1e-1"
+clip-grad: 1.0
+use-distributed-optimizer: true
+
+## ---- parallelism / impl (throughput jobs override tp/cp from the shell) ----
+tensor-model-parallel-size: 1
+pipeline-model-parallel-size: 1
+transformer-impl: local
+distributed-backend: nccl
+
+## ---- tokenizer / mcore ----
+use-mcore-models: true
+tokenizer-type: PretrainedFromHF
+tokenizer-not-use-fast: true
+tokenizer-name-or-path: ""
+make-vocab-size-divisible-by: 1
+padded-vocab-size: 64512
+
+## ---- seq / batch (4x NPU DP anchor: GBS = MBS * 4) ----
+seq-length: 4096
+max-position-embeddings: 4096
+micro-batch-size: 6
+global-batch-size: 24
+
+## ---- arch common (qwen3 family, tied) ----
+disable-bias-linear: true
+position-embedding-type: rope
+use-rotary-position-embeddings: true
+rotary-base: 100000
+normalization: RMSNorm
+swiglu: true
+use-fused-swiglu: true
+rmsnorm-weight-in-fp32: true
+add-rmsnorm-offset: true
+attention-softmax-in-fp32: true
+no-masked-softmax-fusion: true
+no-gradient-accumulation-fusion: true
+qk-layernorm: true
+norm-epsilon: "1e-06"
+init-method-std: 0.01
+
+## ---- kernels ----
+use-flash-attn: true
+use-fused-rotary-pos-emb: true
+
+## ---- train schedule (anchor; sweeps override) ----
+train-iters: 20400
+lr: "3e-4"
+min-lr: "3e-5"
+lr-warmup-iters: 1024
+lr-decay-style: cosine
+attention-dropout: 0.0
+hidden-dropout: 0.0
+initial-loss-scale: 4096
+seed: 42
+bf16: true
+
+## ---- data / output (paths computed by pre-tasks) ----
+split: "98,2,0"
+data-path: []
+log-interval: 10
+save-interval: 5000
+eval-interval: 1000
+eval-iters: 20
+log-timers-to-tensorboard: true
+tensorboard-dir: ""
+ckpt-assume-constant-structure: true
+no-load-optim: true
+no-load-rng: true
+ckpt-format: torch               ## hybrid stacks have dist-ckpt holes; muon arms hang with torch_dist
+load: ""
+save: ""
