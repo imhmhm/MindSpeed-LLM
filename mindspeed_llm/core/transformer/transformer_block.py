@@ -184,6 +184,12 @@ def _apply_hybrid_layer_pattern(layer, global_layer_number):
     if kind == 's':
         for t in targets:
             t.hybrid_sliding_window = args.sliding_window
+        # SWA halo exchange (--cp-swa-mode=halo): the wrapper checks the
+        # impl's flag and skips the head all2all; the impl then runs the
+        # band halo itself (CPDotProductAttentionImpl._swa_halo_forward).
+        if getattr(args, 'cp_swa_mode', 'gather') == 'halo' and args.context_parallel_size > 1:
+            for t in targets:
+                t.hybrid_swa_halo = True
     elif kind == 'f':
         for t in targets:
             t.hybrid_sliding_window = None

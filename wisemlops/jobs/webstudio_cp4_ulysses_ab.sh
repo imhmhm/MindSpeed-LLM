@@ -5,11 +5,16 @@
 ##     conv layers = full-seq all-gather baseline (_AllGatherSeqForCP),
 ##     s/f layers = head all2all (UlyssesContextAttention) + per-layer
 ##     sm4/sm2 hybrid branch (ported section 6).
-## Exactness is pinned offline by test_cp_conv_gather.py (exchange layer)
-## and test_hybrid_swa.py T1/T2 (kernel + branch contracts); here the gate
-## is per-iter loss alignment: small iter1 diff, steady means inside the
-## same-path rerun noise band.
-## Usage: bash webstudio_cp4_ulysses_ab.sh a|b
+##   C (cp4 halo):    B + cp-conv-mode=halo cp-swa-mode=halo — conv layers
+##     fetch only the left neighbor's last k-1 tokens, s layers skip the
+##     head all2all entirely (all 16 heads on the local shard, band halo
+##     of W rows on K/V); f layers unchanged (all2all). Exact math, but a
+##     different kernel decomposition than B, so the gate is a small iter1
+##     loss diff (not bitwise) + a steady mean inside the rerun noise band.
+## Exactness is pinned offline by test_cp_conv_gather.py / test_cp_halo.py
+## (exchange layers) and test_hybrid_swa.py T1/T2 (kernel + branch
+## contracts); here the gate is per-iter loss alignment.
+## Usage: bash webstudio_cp4_ulysses_ab.sh a|b|c
 set -u
 source /usr/local/Ascend/cann/set_env.sh 2>/dev/null || true
 
@@ -38,6 +43,9 @@ LOG=/tmp/cp4_ulysses_ab_${ARM}.log
 EXTRA=()
 if [ "$ARM" = "b" ]; then
     EXTRA=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo micro-batch-size=4 global-batch-size=4)
+elif [ "$ARM" = "c" ]; then
+    EXTRA=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo \
+           cp-conv-mode=halo cp-swa-mode=halo micro-batch-size=4 global-batch-size=4)
 else
     EXTRA=(micro-batch-size=1 global-batch-size=4)
 fi

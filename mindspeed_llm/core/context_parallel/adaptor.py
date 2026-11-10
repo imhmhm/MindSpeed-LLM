@@ -1,6 +1,7 @@
 # Copyright (c) 2025, Huawei Technologies Co., Ltd. All rights reserved.
 # Copyright (c) 2022-2024, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 from functools import wraps
+from megatron.training import get_args
 from mindspeed.core.context_parallel import mpu
 from mindspeed.core.tensor_parallel_y_union_cp import TensorParallelYUnionCP
 from mindspeed.core.context_parallel.model_parallel_utils import get_context_parallel_group_for_hybrid_ulysses
@@ -30,6 +31,24 @@ class CPDotProductAttention(CPDotProductAttentionImpl, MegatronDotProductAttenti
             **kwargs: Keyword arguments passed to parent class.
         """
         CPDotProductAttentionImpl.__init__(self, *args, **kwargs)
+
+
+class HaloAwareUlyssesContextAttention(UlyssesContextAttention):
+    """Ulysses wrapper that lets hybrid 's' layers skip the head all2all.
+
+    SWA-halo layers (hybrid_swa_halo set on the impl by
+    _apply_hybrid_layer_pattern when --cp-swa-mode=halo) exchange only the
+    left neighbor's last W tokens inside CPDotProductAttentionImpl and keep
+    all heads on the local shard, so q/k/v must reach the impl as the local
+    [s/cp, b, h, d] shard — the all2all would both reorder heads and restore
+    the full sequence, breaking the halo frame. Everything else ('f' layers,
+    non-hybrid models) takes the normal all2all path unchanged.
+    """
+
+    def forward(self, query, key, value, *args, **kwargs):
+        if getattr(self.local_attn, 'hybrid_swa_halo', False):
+            return self.local_attn(query, key, value, *args, **kwargs)
+        return super().forward(query, key, value, *args, **kwargs)
 
 
 def attention_init_wrapper(fn):
@@ -73,6 +92,11 @@ def attention_init_wrapper(fn):
                 ulysses_group = mpu.get_context_parallel_group()
             if config.context_parallel_algo in ['hybrid_cp_algo']:
                 ulysses_group = get_context_parallel_group_for_hybrid_ulysses()
-            self.core_attention = UlyssesContextAttention(self.core_attention, ulysses_group)
+            wrapper_cls = (
+                HaloAwareUlyssesContextAttention
+                if getattr(get_args(), 'cp_swa_mode', 'gather') == 'halo'
+                else UlyssesContextAttention
+            )
+            self.core_attention = wrapper_cls(self.core_attention, ulysses_group)
 
     return wrapper

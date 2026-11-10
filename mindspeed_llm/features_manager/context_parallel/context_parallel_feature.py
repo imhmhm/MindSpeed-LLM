@@ -25,6 +25,18 @@ class ContextParallelFeature(MindspeedContextParallelFeature):
             choices=['megatron_cp_algo', 'ulysses_cp_algo', 'hybrid_cp_algo', 'kvallgather_cp_algo'],
             help='context parallel algorithm',
         )
+        # Exchange mode for the causally-banded hybrid mixers under CP
+        # (ulysses): 'gather' restores the full sequence (all-gather
+        # baseline), 'halo' fetches only the left neighbor's band-radius
+        # tokens (exact; see core/context_parallel/halo_exchange.py).
+        group.add_argument(
+            '--cp-conv-mode', type=str, default='gather', choices=['gather', 'halo'],
+            help='context parallel exchange for the short conv (gather=all-gather, halo=p2p band halo)',
+        )
+        group.add_argument(
+            '--cp-swa-mode', type=str, default='gather', choices=['gather', 'halo'],
+            help='context parallel exchange for the SWA layers (gather=head all2all, halo=p2p band halo)',
+        )
 
         # ring context parallel
         group.add_argument('--cp-window-size', type=int, default=1)
@@ -60,6 +72,21 @@ class ContextParallelFeature(MindspeedContextParallelFeature):
                 raise AssertionError("Context parallel does not support sliding_windows")
             if _is_deepseek4_spec(args) and args.context_parallel_algo != 'kvallgather_cp_algo':
                 raise AssertionError("DeepSeek4 only supports kvallgather_cp_algo when context parallel is enabled")
+            halo_modes = [m for m in (args.cp_conv_mode, args.cp_swa_mode) if m == 'halo']
+            if halo_modes:
+                if args.context_parallel_algo != 'ulysses_cp_algo':
+                    raise AssertionError("cp-conv-mode/cp-swa-mode halo requires ulysses_cp_algo")
+                if not getattr(args, 'hybrid_layer_pattern', None):
+                    raise AssertionError("cp-conv-mode/cp-swa-mode halo requires hybrid_layer_pattern")
+                shard = args.seq_length // args.context_parallel_size
+                if args.cp_swa_mode == 'halo' and args.sliding_window is not None and shard <= args.sliding_window:
+                    raise AssertionError(
+                        f"cp-swa-mode halo needs shard ({shard}) > sliding_window ({args.sliding_window})"
+                    )
+                if args.cp_conv_mode == 'halo' and shard <= args.conv_kernel_size - 1:
+                    raise AssertionError(
+                        f"cp-conv-mode halo needs shard ({shard}) > conv_kernel_size-1 ({args.conv_kernel_size - 1})"
+                    )
 
         # kvallgather_cp_algo
         if args.context_parallel_size > 1 and args.context_parallel_algo == 'kvallgather_cp_algo':

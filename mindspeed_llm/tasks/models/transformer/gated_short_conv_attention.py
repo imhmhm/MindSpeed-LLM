@@ -30,6 +30,8 @@ from megatron.core import mpu
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.training import get_args
 
+from mindspeed_llm.core.context_parallel.halo_exchange import HaloPrefixCat
+
 
 class _AllGatherSeqForCP(torch.autograd.Function):
     """CP baseline exchange for causal conv: all-gather the full sequence
@@ -100,6 +102,7 @@ class CustomGatedShortConvAttention(MegatronModule):
                 "(full-sequence all-gather baseline; halo variant later)"
             )
         self.cp_size = args.context_parallel_size
+        self.cp_conv_mode = getattr(args, 'cp_conv_mode', 'gather')
         self.layer_number = layer_number
         self.hidden_size = config.hidden_size
         self.kernel_size = args.conv_kernel_size
@@ -159,14 +162,22 @@ class CustomGatedShortConvAttention(MegatronModule):
         inference_params=None,
     ):
         # hidden_states: [S, B, H] (megatron local impl) -> [B, S, H]
-        # CP baseline: restore the full sequence for the mixer (the causal conv
-        # needs a k-1 left context that crosses the cp shard boundary),
-        # compute on the full sequence, hand back only this rank's shard.
-        # Autograd-safe: gather bwd = reduce-scatter; the exit slice bwd
-        # zero-pads (each rank's downstream grad lives only on its shard).
-        if self.cp_size > 1:
+        # CP exchange, two modes:
+        #   gather (baseline): restore the full sequence (_AllGatherSeqForCP),
+        #     compute on it, slice this rank's shard back out (bwd zero-pads).
+        #   halo: prepend only the left neighbor's last k-1 tokens
+        #     (HaloPrefixCat; exact — every output row's conv window is fully
+        #     contained). rank 0 has no left neighbor and keeps its shard
+        #     as-is: no prefix to trim (pinned by test_cp_halo.py T-H1).
+        cp_halo = self.cp_size > 1 and self.cp_conv_mode == 'halo'
+        if self.cp_size > 1 and not cp_halo:
             hidden_states = _AllGatherSeqForCP.apply(hidden_states)
-        shard = hidden_states.shape[0] // self.cp_size
+        prefix = 0
+        if cp_halo:
+            halo = self.kernel_size - 1
+            assert halo < hidden_states.shape[0], "conv halo needs shard size > k-1"
+            hidden_states = HaloPrefixCat.apply(hidden_states, halo, mpu.get_context_parallel_group())
+            prefix = halo if mpu.get_context_parallel_rank() > 0 else 0
         x = hidden_states.transpose(0, 1)
         seq_len = x.shape[1]
 
@@ -178,7 +189,11 @@ class CustomGatedShortConvAttention(MegatronModule):
 
         out = self.out_proj(y)
         out0 = out[0]
-        if self.cp_size > 1:
+        if cp_halo:
+            if prefix:
+                out0 = out0[:, prefix:]
+        elif self.cp_size > 1:
+            shard = out0.shape[1] // self.cp_size
             cp_rank = mpu.get_context_parallel_rank()
             out0 = out0[:, cp_rank * shard:(cp_rank + 1) * shard]
         return (out0.transpose(0, 1), out[1])
