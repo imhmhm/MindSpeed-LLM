@@ -10,6 +10,12 @@ no NPU:
         first R output rows): matches a torch fp32 full-sequence causal
         windowed-attention reference on every shard row. This pins the
         concat-frame row alignment that would otherwise fail silently.
+        Backward: q/k/v shard input grads also match the reference grads —
+        pinning the cross-rank K/V path (halo-row grads sent LEFT + right
+        neighbor's tail grad accumulated in), not just grad-is-not-None.
+        With W < s a key row's grad spans at most two ranks (its own frame
+        + the right neighbor's halo frame), so shard grads tiling the
+        reference grads is the complete check.
 
 The NPU kernel semantics themselves are pinned by test_hybrid_swa.py T1
 (sm4+pre=W == exact window); the end-to-end gates are T-CP1 reruns.
@@ -94,8 +100,20 @@ def t_h2_swa(rank):
     q = torch.randn(S, B, H)
     k = torch.randn(S, B, H)
     v = torch.randn(S, B, H)
-    ref = band_attention_ref(q, k, v, heads=4, window=W)         # [S, B, H]
-    ref_rows = ref[rank * S_PER:(rank + 1) * S_PER]
+
+    # Reference with input grads: full-sequence forward + backward. Each
+    # rank's shard loss tiles the global loss (disjoint query rows), so the
+    # reference shard grad for k/v includes exactly the two contributions the
+    # impl must assemble (own frame + right neighbor's halo frame).
+    ref_q = q.clone().requires_grad_(True)
+    ref_k = k.clone().requires_grad_(True)
+    ref_v = v.clone().requires_grad_(True)
+    ref = band_attention_ref(ref_q, ref_k, ref_v, heads=4, window=W)
+    ref.sum().backward()
+    ref_rows = ref.detach()[rank * S_PER:(rank + 1) * S_PER]
+    q_ref_g = ref_q.grad[rank * S_PER:(rank + 1) * S_PER]
+    k_ref_g = ref_k.grad[rank * S_PER:(rank + 1) * S_PER]
+    v_ref_g = ref_v.grad[rank * S_PER:(rank + 1) * S_PER]
 
     q_l = q[rank * S_PER:(rank + 1) * S_PER].clone().requires_grad_(True)
     k_l = k[rank * S_PER:(rank + 1) * S_PER].clone().requires_grad_(True)
@@ -110,10 +128,18 @@ def t_h2_swa(rank):
     assert torch.allclose(out, ref_rows, atol=1e-4), (
         f"H2 rank{rank}: halo attention mismatch max|d|={(out - ref_rows).abs().max():.3e}"
     )
-    # grads flow through the halo exchange without error (exactness of the
-    # value path is the gate here; grad semantics are covered by H1).
     out.sum().backward()
-    assert q_l.grad is not None and k_l.grad is not None and v_l.grad is not None
+    # Input grads vs the full-sequence reference: q grads are purely local
+    # (dummy rows carry no loss); k/v shard grads must include the halo
+    # grads this rank SENT LEFT (rows [0:W] of the frame belong to the left
+    # neighbor's tail, so they are absent here by construction) plus the
+    # tail grads RECVD from the right neighbor and accumulated in.
+    for name, got, want in (("q", q_l.grad, q_ref_g), ("k", k_l.grad, k_ref_g), ("v", v_l.grad, v_ref_g)):
+        assert got is not None, f"H2 rank{rank}: {name} grad is None"
+        d = (got - want).abs().max()
+        assert torch.allclose(got, want, atol=1e-4), (
+            f"H2 rank{rank}: {name} input grad mismatch max|d|={d:.3e}"
+        )
 
 
 def worker(rank, port):

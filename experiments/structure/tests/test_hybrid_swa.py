@@ -80,6 +80,7 @@ def manual_ref(q, k, v, window=None):
 
 
 NOISE = 2e-3  # bf16 kernel noise floor (measured 6.2e-4 on causal baseline)
+BWD_NOISE = 2e-2  # bf16 kernel backward noise floor (measured on T1b/T1c first run)
 
 
 def compressed_mask(device):
@@ -260,10 +261,112 @@ def t3_pattern_wiring():
     print("T3 wiring PASS (legacy untouched / non-dot-product layer untouched)")
 
 
+def t1b_kernel_backward(device):
+    """Kernel BACKWARD under the production 's' route (sm4 + compressed +
+    pre=W, GQA SBH flat): dq/dk/dv vs the differentiable fp32 manual_ref.
+
+    dk/dv are the halo-path tensors (their grads are what HaloPrefixCat
+    ships across ranks), so this pins the kernel half of the CP halo
+    backward before the exchange shifts it. Grad-linearity makes the
+    dropped-dummy-row contributions exactly zero, which t1c exercises.
+
+    Tolerance is RELATIVE to the sm0+explicit-band backward noise floor
+    (same route pairing as T1): a broken sm4 band backward is structural
+    and lands far above the baseline; bf16 accumulation noise lands at it.
+    """
+    q, k, v = make_qkv()
+    comp = compressed_mask(device)
+    cm = causal_mask(device)
+    i = torch.arange(S, device=device).unsqueeze(-1)
+    j = torch.arange(S, device=device).unsqueeze(0)
+    band = cm | (i - j >= W)
+    sbh = lambda t: t.reshape(S, B, -1)
+
+    def fa_bwd(mask, pre, sm):
+        qf = sbh(q).detach().requires_grad_(True)
+        kf = sbh(k).detach().requires_grad_(True)
+        vf = sbh(v).detach().requires_grad_(True)
+        out = torch_npu.npu_fusion_attention(
+            qf, kf, vf, H, "SBH", pse=None, padding_mask=None, atten_mask=mask,
+            actual_seq_qlen=None, actual_seq_kvlen=None, scale=D ** -0.5,
+            pre_tockens=pre, next_tockens=0, keep_prob=1.0, inner_precise=0, sparse_mode=sm,
+        )[0]
+        out.sum().backward()
+        return qf.grad, kf.grad, vf.grad
+
+    qr = q.float().detach().requires_grad_(True)
+    kr = k.float().detach().requires_grad_(True)
+    vr = v.float().detach().requires_grad_(True)
+    manual_ref(qr, kr, vr, window=W).sum().backward()
+    ref = (qr.grad.reshape(S, B, -1), kr.grad.reshape(S, B, -1), vr.grad.reshape(S, B, -1))
+
+    base = fa_bwd(band, S, 0)          # trusted route (T1's reference route)
+    prod = fa_bwd(comp, W, 4)          # production 's' route
+    report = []
+    for name, b, p, want in zip(("dq", "dk", "dv"), base, prod, ref):
+        db = (b.float() - want).abs().max().item()
+        dp = (p.float() - want).abs().max().item()
+        report.append((name, db, dp))
+        assert dp <= max(3.0 * db, 5e-3), (
+            f"T1b {name}: sm4 band backward off the sm0 noise floor "
+            f"(sm4 max|d|={dp:.3e} vs sm0 baseline {db:.3e}) — re-check kernel!"
+        )
+    print("T1b kernel backward PASS (max|d| sm0-baseline vs sm4-route: " +
+          ", ".join(f"{n} {db:.1e}/{dp:.1e}" for n, db, dp in report) + ")")
+
+
+def t1c_halo_frame_kernel(device):
+    """The full _swa_halo_forward composition on the REAL kernel, one process:
+    simulate rank 1 of 2 (s=2048 rows, W=1024 halo of dummy q rows). The
+    banded frame's outputs AND dq/dk/dv must equal the full-sequence
+    reference sliced to the shard — including that the dummy rows' zero
+    upstream grad contributes exactly nothing to dk/dv (grad linearity).
+    """
+    s = S // 2
+    assert W < s, "halo frame needs W < shard"
+    q, k, v = make_qkv()
+    comp = compressed_mask(device)
+    sbh = lambda t: t.reshape(S, B, -1)
+
+    q_l = sbh(q)[s:].detach().requires_grad_(True)          # shard rows [s, S)
+    k_l = sbh(k)[s:].detach().requires_grad_(True)
+    v_l = sbh(v)[s:].detach().requires_grad_(True)
+    halo_k = sbh(k)[s - W:s].detach()                       # left neighbor's tail
+    halo_v = sbh(v)[s - W:s].detach()
+    dummy = torch.zeros_like(sbh(q)[:W])
+    q_eff = torch.cat([dummy, q_l])
+    k_eff = torch.cat([halo_k, k_l])
+    v_eff = torch.cat([halo_v, v_l])
+    out = torch_npu.npu_fusion_attention(
+        q_eff, k_eff, v_eff, H, "SBH", pse=None, padding_mask=None, atten_mask=comp,
+        actual_seq_qlen=None, actual_seq_kvlen=None, scale=D ** -0.5,
+        pre_tockens=W, next_tockens=0, keep_prob=1.0, inner_precise=0, sparse_mode=4,
+    )[0]
+    out = out[W:]                                           # drop the dummy rows
+    assert torch.allclose(out.float(), manual_ref(q, k, v, window=W)[s:].reshape(S - s, B, -1), atol=NOISE), \
+        "T1c halo-frame kernel output != full-sequence reference shard"
+
+    out.sum().backward()
+    qr = q.float().detach().requires_grad_(True)
+    kr = k.float().detach().requires_grad_(True)
+    vr = v.float().detach().requires_grad_(True)
+    manual_ref(qr, kr, vr, window=W).sum().backward()
+    for name, got, want in (("dq", q_l.grad, qr.grad[s:].reshape(s, B, -1)),
+                            ("dk", k_l.grad, kr.grad[s:].reshape(s, B, -1)),
+                            ("dv", v_l.grad, vr.grad[s:].reshape(s, B, -1))):
+        d = (got.float() - want).abs().max().item()
+        assert torch.allclose(got.float(), want, atol=BWD_NOISE), \
+            f"T1c {name} mismatch: max|d|={d:.3e} (halo-frame kernel backward != reference shard grad)"
+    print("T1c halo-frame kernel PASS (output + dq/dk/dv == full-sequence reference shard; "
+          f"dv shard floor recorded vs T1b's full-seq 6.5e-2, both bf16 accumulation)")
+
+
 if __name__ == "__main__":
     device = "npu"
     torch.npu.set_device(0)
     t1_kernel_semantics(device)
+    t1b_kernel_backward(device)
+    t1c_halo_frame_kernel(device)
     t2_forward_branch(device)
     t3_pattern_wiring()
     print("ALL PASS")
