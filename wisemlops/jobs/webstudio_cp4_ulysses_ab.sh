@@ -11,10 +11,14 @@
 ##     of W rows on K/V); f layers unchanged (all2all). Exact math, but a
 ##     different kernel decomposition than B, so the gate is a small iter1
 ##     loss diff (not bitwise) + a steady mean inside the rerun noise band.
+##   D (conv-halo only): B + cp-conv-mode=halo (s/f layers still all2all) —
+##     isolates the conv halo contribution.
+##   E (swa-halo only):  B + cp-swa-mode=halo (conv still all-gather) —
+##     isolates the s-layer bypass contribution.
 ## Exactness is pinned offline by test_cp_conv_gather.py / test_cp_halo.py
-## (exchange layers) and test_hybrid_swa.py T1/T2 (kernel + branch
-## contracts); here the gate is per-iter loss alignment.
-## Usage: bash webstudio_cp4_ulysses_ab.sh a|b|c
+## (exchange layers, fwd+bwd input grads) and test_hybrid_swa.py T1/T1b/T1c
+## (kernel fwd+bwd semantics); here the gate is per-iter loss alignment.
+## Usage: bash webstudio_cp4_ulysses_ab.sh a|b|c|d|e
 set -u
 source /usr/local/Ascend/cann/set_env.sh 2>/dev/null || true
 
@@ -37,18 +41,20 @@ RUN_ROOT=$HOME/work/dataset/huashan_zhh_wulan_turbo/structure/runs
 DATA_MIX="[1, 'dclm_top10/dclm_top_0_text', 1, 'siye_zh_edu_4p_combin/all_r13_b9_4plus_v0_text', 1, 'stack_edu/stack_edu_all_text', 0.4, 'megamath/megamath_web_0_text', 0.4, 'megamath/megamath_web_1_text', 0.05, 'data_contamination_strict/exams_zh_clean_text', 0.1, 'data_contamination_strict/siye_exams_zh_new_clean_text', 0.05, 'data_contamination_strict/siye_exams_en_wony_clean_text',]"
 
 ITERS=50
+GBS=4
+SEQ=4096
 ARM=${1:-a}
 LOG=/tmp/cp4_ulysses_ab_${ARM}.log
 
+CP_BASE=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo micro-batch-size=4 global-batch-size=4)
 EXTRA=()
-if [ "$ARM" = "b" ]; then
-    EXTRA=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo micro-batch-size=4 global-batch-size=4)
-elif [ "$ARM" = "c" ]; then
-    EXTRA=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo \
-           cp-conv-mode=halo cp-swa-mode=halo micro-batch-size=4 global-batch-size=4)
-else
-    EXTRA=(micro-batch-size=1 global-batch-size=4)
-fi
+case "$ARM" in
+    b) EXTRA=("${CP_BASE[@]}") ;;
+    c) EXTRA=("${CP_BASE[@]}" cp-conv-mode=halo cp-swa-mode=halo) ;;
+    d) EXTRA=("${CP_BASE[@]}" cp-conv-mode=halo) ;;
+    e) EXTRA=("${CP_BASE[@]}" cp-swa-mode=halo) ;;
+    *) EXTRA=(micro-batch-size=1 global-batch-size=4) ;;
+esac
 
 MASTER_PORT=60481 timeout 3000 python wisemlops/launch.py \
     --config wisemlops/configs/s1v2_d1_14l_pretrain.yaml \
@@ -68,4 +74,13 @@ MASTER_PORT=60481 timeout 3000 python wisemlops/launch.py \
     enable_tensorboard=false \
     "${EXTRA[@]}" \
     > >(tee $LOG) 2>&1
-echo "exit=$? arm=$ARM iters_done=$(grep -cE "iteration +[0-9]+/ +${ITERS}" $LOG)"
+rc=$?
+
+n=$(grep -cE "iteration +[0-9]+/ +${ITERS}" $LOG 2>/dev/null || true)
+if [ "$n" -ge "$ITERS" ]; then
+    grep -oE "iteration +[0-9]+/ +${ITERS} \|.*elapsed time per iteration \(ms\): [0-9.]+" $LOG \
+      | awk -v it=$ITERS '{for(i=1;i<=NF;i++) if($i=="(ms):"){ms=$(i+1); n=substr($2,1,index($2,"/")-1)+0; if(n>=10) print ms}}' \
+      | sort -n | awk -v gbs=$GBS -v seq=$SEQ -v arm=$ARM '{a[NR]=$1} END{if(NR%2) m=a[(NR+1)/2]; else m=(a[NR/2]+a[NR/2+1])/2; printf "cp4_4K arm=%s clean_med_ms=%.1f tok_per_s_per_npu=%.0f\n", arm, m, gbs*seq*1000/m/4}'
+else
+    echo "cp4_4K arm=${ARM} FAIL(rc=$rc iters=$n) — tail:"; tail -6 $LOG
+fi

@@ -32,21 +32,27 @@ GBS=4
 #   all2all). ARM=halo: + cp-conv-mode=halo cp-swa-mode=halo — conv fetches
 #   only the left neighbor's k-1 tokens, s layers keep all 16 heads on the
 #   local 8K shard with a W-row K/V halo (no all2all, no 4-head full-seq
-#   kernel). Exact math; loss gate = small iter1 diff + steady mean in the
+#   kernel). ARM=conv: cp-conv-mode=halo only. ARM=swa: cp-swa-mode=halo
+#   only (mixed arms decompose the halo gain by layer type).
+# Exact math; loss gate = small iter1 diff + steady mean in the
 #   rerun noise band (4K T-CP1'c: iter1 +6e-5, tail mean within band).
 ARM=${1:-gather}
 
 run_dir=$RUN_ROOT/longseq32k_d1_14l_cp4_ulysses
-if [ "$ARM" = "halo" ]; then
-  run_dir=$RUN_ROOT/longseq32k_d1_14l_cp4_halo
-fi
+case "$ARM" in
+  halo) run_dir=$RUN_ROOT/longseq32k_d1_14l_cp4_halo ;;
+  conv) run_dir=$RUN_ROOT/longseq32k_d1_14l_cp4_convhalo ;;
+  swa)  run_dir=$RUN_ROOT/longseq32k_d1_14l_cp4_swahalo ;;
+esac
 log=$run_dir/train.log
 mkdir -p $run_dir
 
 HALO_OPTS=()
-if [ "$ARM" = "halo" ]; then
-  HALO_OPTS=(cp-conv-mode=halo cp-swa-mode=halo)
-fi
+case "$ARM" in
+  halo) HALO_OPTS=(cp-conv-mode=halo cp-swa-mode=halo) ;;
+  conv) HALO_OPTS=(cp-conv-mode=halo) ;;
+  swa)  HALO_OPTS=(cp-swa-mode=halo) ;;
+esac
 
 MASTER_PORT=60491 timeout 2400 python wisemlops/launch.py \
     --config wisemlops/configs/s1v2_d1_14l_pretrain.yaml \
