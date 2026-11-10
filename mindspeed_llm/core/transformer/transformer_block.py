@@ -168,12 +168,25 @@ def _apply_hybrid_layer_pattern(layer, global_layer_number):
         return
     kind = pattern[global_layer_number - 1]
     core_attention = getattr(getattr(layer, 'self_attention', None), 'core_attention', None)
-    if core_attention is None or not hasattr(core_attention, 'layer_number'):
+    if core_attention is None:
+        return
+    # CP (ulysses) wraps core_attention in UlyssesContextAttention; the
+    # per-layer window attribute is consumed by the inner impl
+    # (wrapper.local_attn = CPDotProductAttention). Set it on both so the
+    # contract holds with and without CP.
+    targets = [core_attention]
+    inner = getattr(core_attention, 'local_attn', None)
+    if inner is not None:
+        targets.append(inner)
+    targets = [t for t in targets if hasattr(t, 'layer_number')]
+    if not targets:
         return
     if kind == 's':
-        core_attention.hybrid_sliding_window = args.sliding_window
+        for t in targets:
+            t.hybrid_sliding_window = args.sliding_window
     elif kind == 'f':
-        core_attention.hybrid_sliding_window = None
+        for t in targets:
+            t.hybrid_sliding_window = None
 
 
 def _transformer_block_build_layers(self):

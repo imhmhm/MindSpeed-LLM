@@ -20,13 +20,55 @@ from dataclasses import dataclass
 from typing import Union
 
 import torch
+import torch.distributed
 from torch import nn
 
 from megatron.core.transformer import ModuleSpec, build_module
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.enums import AttnMaskType
+from megatron.core import mpu
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.training import get_args
+
+
+class _AllGatherSeqForCP(torch.autograd.Function):
+    """CP baseline exchange for causal conv: all-gather the full sequence
+    before the mixer, slice the local shard out of the result afterwards.
+
+    Exactness (not an approximation): every rank runs the same
+    full-sequence conv, so rank r slicing its own shard reproduces the
+    non-CP forward bitwise (all_gather_into_tensor concatenates cp chunks in
+    rank order = the contiguous sequence as split by
+    _get_batch_on_this_cp_rank_in_ulysses_cp).
+
+    Backward: each rank's grad w.r.t. the full input is nonzero only where
+    its downstream shard contributed (causal k7 keeps that within k-1 tokens
+    of the shard); the true input grad is the sum over ranks — exactly
+    reduce_scatter over the CP group (the mcore _gather_along_first_dim
+    fwd-gather / bwd-reduce-scatter pattern).
+    """
+
+    @staticmethod
+    def forward(ctx, input_):
+        ctx.group = mpu.get_context_parallel_group()
+        world = torch.distributed.get_world_size(ctx.group)
+        out = torch.empty(
+            input_.shape[0] * world, *input_.shape[1:],
+            dtype=input_.dtype, device=input_.device,
+        )
+        torch.distributed.all_gather_into_tensor(out, input_.contiguous(), group=ctx.group)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        group = ctx.group
+        world = torch.distributed.get_world_size(group)
+        grad = torch.empty(
+            grad_output.shape[0] // world, *grad_output.shape[1:],
+            dtype=grad_output.dtype, device=grad_output.device,
+        )
+        torch.distributed.reduce_scatter_tensor(grad, grad_output.contiguous(), group=group)
+        return grad
 
 
 @dataclass
@@ -48,10 +90,16 @@ class CustomGatedShortConvAttention(MegatronModule):
     ):
         super().__init__(config)
         args = get_args()
-        if args.tensor_model_parallel_size > 1 or args.context_parallel_size > 1:
+        if args.tensor_model_parallel_size > 1:
             raise AssertionError(
-                "CustomGatedShortConvAttention does not support tensor parallel and context parallel"
+                "CustomGatedShortConvAttention does not support tensor parallel"
             )
+        if args.context_parallel_size > 1 and args.context_parallel_algo != 'ulysses_cp_algo':
+            raise AssertionError(
+                "CustomGatedShortConvAttention under CP requires ulysses_cp_algo "
+                "(full-sequence all-gather baseline; halo variant later)"
+            )
+        self.cp_size = args.context_parallel_size
         self.layer_number = layer_number
         self.hidden_size = config.hidden_size
         self.kernel_size = args.conv_kernel_size
@@ -111,6 +159,14 @@ class CustomGatedShortConvAttention(MegatronModule):
         inference_params=None,
     ):
         # hidden_states: [S, B, H] (megatron local impl) -> [B, S, H]
+        # CP baseline: restore the full sequence for the mixer (the causal conv
+        # needs a k-1 left context that crosses the cp shard boundary),
+        # compute on the full sequence, hand back only this rank's shard.
+        # Autograd-safe: gather bwd = reduce-scatter; the exit slice bwd
+        # zero-pads (each rank's downstream grad lives only on its shard).
+        if self.cp_size > 1:
+            hidden_states = _AllGatherSeqForCP.apply(hidden_states)
+        shard = hidden_states.shape[0] // self.cp_size
         x = hidden_states.transpose(0, 1)
         seq_len = x.shape[1]
 
@@ -121,7 +177,11 @@ class CustomGatedShortConvAttention(MegatronModule):
         y = c * conv_out.transpose(1, 2)             # [B, S, H]
 
         out = self.out_proj(y)
-        return (out[0].transpose(0, 1), out[1])
+        out0 = out[0]
+        if self.cp_size > 1:
+            cp_rank = mpu.get_context_parallel_rank()
+            out0 = out0[:, cp_rank * shard:(cp_rank + 1) * shard]
+        return (out0.transpose(0, 1), out[1])
 
 
 gated_short_conv_attention_spec = ModuleSpec(

@@ -22,7 +22,7 @@ class ContextParallelFeature(MindspeedContextParallelFeature):
             '--context-parallel-algo',
             type=str,
             default='megatron_cp_algo',
-            choices=['megatron_cp_algo', 'hybrid_cp_algo', 'kvallgather_cp_algo'],
+            choices=['megatron_cp_algo', 'ulysses_cp_algo', 'hybrid_cp_algo', 'kvallgather_cp_algo'],
             help='context parallel algorithm',
         )
 
@@ -50,7 +50,13 @@ class ContextParallelFeature(MindspeedContextParallelFeature):
                 raise AssertionError("Context parallel does not support alibi")
             if args.use_kv_cache:
                 raise AssertionError("Context parallel does not support use_kv_cache")
-            if args.sliding_window is not None and args.seq_length > args.sliding_window:
+            if (args.sliding_window is not None and args.seq_length > args.sliding_window
+                    and not getattr(args, 'hybrid_layer_pattern', None)):
+                # Released for hybrid stacks under ulysses: after the head
+                # all2all each rank holds the full sequence, so per-layer
+                # window semantics (CPDotProductAttentionImpl hybrid branch,
+                # sm4+pre=W on 's' layers) are exact. Plain global-SWA models
+                # (no hybrid_layer_pattern) keep the guard.
                 raise AssertionError("Context parallel does not support sliding_windows")
             if _is_deepseek4_spec(args) and args.context_parallel_algo != 'kvallgather_cp_algo':
                 raise AssertionError("DeepSeek4 only supports kvallgather_cp_algo when context parallel is enabled")

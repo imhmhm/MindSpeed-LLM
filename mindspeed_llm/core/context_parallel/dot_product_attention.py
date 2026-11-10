@@ -31,6 +31,10 @@ from mindspeed.core.context_parallel.model_parallel_utils import (get_context_pa
                                            get_ring_group_for_intra_window_send_recv_overlap)
 
 from mindspeed_llm.training.utils import recompute_valid_actual_seq_len
+from mindspeed_llm.core.transformer.custom_dot_product_attention import (
+    _swa_compressed_mask,
+    _HYBRID_WINDOW_UNSET,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -302,6 +306,40 @@ class CPDotProductAttentionImpl:
                     torch.ones(seq_length, seq_length), 1).bool().npu()
             else:
                 self.attention_mask = attention_mask
+
+        # ---------------------------------------------------------------------
+        # Hybrid per-layer window contract (ported from
+        # CustomDotProductAttentionImpl section 6; same T2 contract,
+        # experiments/structure/tests/test_hybrid_swa.py):
+        #   's' layer -> sm4 + pre=W + next=0 + compressed mask (exact band)
+        #   'f' layer / legacy-in-hybrid -> sm2 + pre=65536 + compressed
+        #     (exact causal; re-pins the process-global args an earlier 's'
+        #     layer mutated, which would otherwise silently window this layer)
+        # Valid under ulysses: the head all2all in UlyssesContextAttention has
+        # already restored the full sequence on this rank, so band/causal
+        # semantics match the non-CP SBH path token-for-token.
+        # ---------------------------------------------------------------------
+        hybrid_window = getattr(self, 'hybrid_sliding_window', _HYBRID_WINDOW_UNSET)
+        effective_window = args.sliding_window if hybrid_window is _HYBRID_WINDOW_UNSET else hybrid_window
+        use_sliding_windows = effective_window is not None and seq_length > effective_window
+        if use_sliding_windows:
+            self.attention_mask = _swa_compressed_mask(query.device)
+            args.pre_tockens = effective_window
+            args.next_tockens = 0
+            args.sparse_mode = 4
+            self.sparse_mode = 4
+        elif hybrid_window is not _HYBRID_WINDOW_UNSET:
+            self.attention_mask = _swa_compressed_mask(query.device)
+            args.pre_tockens = 65536
+            args.next_tockens = 0
+            args.sparse_mode = 2
+            self.sparse_mode = 2
+        elif getattr(args, 'hybrid_layer_pattern', None) and args.shape_order != 'TND':
+            self.attention_mask = _swa_compressed_mask(query.device)
+            args.pre_tockens = 65536
+            args.next_tockens = 0
+            args.sparse_mode = 2
+            self.sparse_mode = 2
 
 
         if not args.mla_fa_divide_qk:
