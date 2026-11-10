@@ -60,7 +60,7 @@ def worker(rank, port):
     # CP baseline path: contiguous shard -> all-gather -> conv -> local slice
     # (same layout discipline as CustomGatedShortConvAttention.forward).
     local = global_x[rank * S_PER:(rank + 1) * S_PER].contiguous().requires_grad_(True)
-    full = _AllGatherSeqForCP.apply(local)                       # [S, B, H]
+    full = _AllGatherSeqForCP.apply(local, dist.group.WORLD)     # [S, B, H]
     assert torch.equal(full, global_x), f"rank{rank}: fwd gather != full sequence"
     y = causal_depthwise(full.transpose(0, 1), weight)[:, rank * S_PER:(rank + 1) * S_PER]
     y.sum().backward()

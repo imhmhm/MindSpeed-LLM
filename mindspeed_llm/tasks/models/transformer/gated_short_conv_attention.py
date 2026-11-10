@@ -28,37 +28,43 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core import mpu
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
+from megatron.core.tensor_parallel.layers import (
+    Parameter,
+    linear_with_grad_accumulation_and_async_allreduce as linear_with_accum,
+)
 from megatron.training import get_args
 
 from mindspeed_llm.core.context_parallel.halo_exchange import HaloPrefixCat
 
 
 class _AllGatherSeqForCP(torch.autograd.Function):
-    """CP baseline exchange for causal conv: all-gather the full sequence
-    before the mixer, slice the local shard out of the result afterwards.
+    """Sequence-shard baseline exchange for causal conv: all-gather the full
+    sequence before the mixer, slice the local shard out of the result
+    afterwards. Works for any sequence-sharding group (CP group, or the TP
+    group under SP — both shard the sequence dim in rank order, which is
+    what all_gather_into_tensor concatenates along).
 
     Exactness (not an approximation): every rank runs the same
     full-sequence conv, so rank r slicing its own shard reproduces the
-    non-CP forward bitwise (all_gather_into_tensor concatenates cp chunks in
-    rank order = the contiguous sequence as split by
-    _get_batch_on_this_cp_rank_in_ulysses_cp).
+    non-CP forward bitwise (all_gather_into_tensor concatenates shards in
+    rank order = the contiguous sequence as split on input).
 
     Backward: each rank's grad w.r.t. the full input is nonzero only where
     its downstream shard contributed (causal k7 keeps that within k-1 tokens
     of the shard); the true input grad is the sum over ranks — exactly
-    reduce_scatter over the CP group (the mcore _gather_along_first_dim
+    reduce_scatter over the group (the mcore _gather_along_first_dim
     fwd-gather / bwd-reduce-scatter pattern).
     """
 
     @staticmethod
-    def forward(ctx, input_):
-        ctx.group = mpu.get_context_parallel_group()
-        world = torch.distributed.get_world_size(ctx.group)
+    def forward(ctx, input_, group):
+        ctx.group = group
+        world = torch.distributed.get_world_size(group)
         out = torch.empty(
             input_.shape[0] * world, *input_.shape[1:],
             dtype=input_.dtype, device=input_.device,
         )
-        torch.distributed.all_gather_into_tensor(out, input_.contiguous(), group=ctx.group)
+        torch.distributed.all_gather_into_tensor(out, input_.contiguous(), group=group)
         return out
 
     @staticmethod
@@ -70,7 +76,7 @@ class _AllGatherSeqForCP(torch.autograd.Function):
             dtype=grad_output.dtype, device=grad_output.device,
         )
         torch.distributed.reduce_scatter_tensor(grad, grad_output.contiguous(), group=group)
-        return grad
+        return grad, None
 
 
 @dataclass
@@ -92,45 +98,75 @@ class CustomGatedShortConvAttention(MegatronModule):
     ):
         super().__init__(config)
         args = get_args()
-        if args.tensor_model_parallel_size > 1:
-            raise AssertionError(
-                "CustomGatedShortConvAttention does not support tensor parallel"
-            )
         if args.context_parallel_size > 1 and args.context_parallel_algo != 'ulysses_cp_algo':
             raise AssertionError(
                 "CustomGatedShortConvAttention under CP requires ulysses_cp_algo "
                 "(full-sequence all-gather baseline; halo variant later)"
             )
         self.cp_size = args.context_parallel_size
+        self.tp_size = args.tensor_model_parallel_size
+        # SP shards the sequence across the TP group in rank order (mappings.
+        # py _gather/_split_along_first_dim) — the same sharding contract CP
+        # uses, so the exchange code below is group-agnostic.
+        self.sp_enabled = bool(getattr(args, 'sequence_parallel', False)) and self.tp_size > 1
+        if self.cp_size > 1 and self.sp_enabled:
+            # With CP*TP the sequence order is cp-outer x tp-inner and the
+            # left boundary of a tp-shard inside a cp group is not the simple
+            # rank-1 neighbor; support one sequence-sharding axis at a time.
+            raise AssertionError(
+                "CustomGatedShortConvAttention: sharding the sequence by both "
+                "CP and TP+SP at once is not supported (pick one)"
+            )
         self.cp_conv_mode = getattr(args, 'cp_conv_mode', 'gather')
         self.layer_number = layer_number
         self.hidden_size = config.hidden_size
         self.kernel_size = args.conv_kernel_size
 
-        self.in_proj = build_module(
-            submodules.in_proj,
-            self.hidden_size,
-            3 * self.hidden_size,
-            config=config,
-            init_method=config.init_method,
-            gather_output=False,
-            bias=False,
-            skip_bias_add=False,
-            is_expert=False,
-            tp_comm_buffer_name='fc1',
-        )
-        self.out_proj = build_module(
-            submodules.out_proj,
-            self.hidden_size,
-            self.hidden_size,
-            config=config,
-            init_method=config.output_layer_init_method,
-            bias=False,
-            input_is_parallel=True,
-            skip_bias_add=True,
-            is_expert=False,
-            tp_comm_buffer_name='fc2',
-        )
+        if self.tp_size > 1:
+            # Duplicated (non-sharded) weights under TP: the conv block is
+            # token-wise linear + per-channel depthwise + elementwise gating,
+            # so on ANY sequence shard local compute is exact — the forward
+            # path needs no TP communication at all (halo fetches only the
+            # k-1 left-neighbor tokens). Weight grads are per-shard partials,
+            # summed by the TP-group all-reduce in finalize_model_grads.
+            # _allreduce_layernorm_grads (the same hook megatron uses for
+            # replicated layernorm weights under SP).
+            self.in_proj_weight = Parameter(
+                torch.empty(3 * self.hidden_size, self.hidden_size, dtype=config.params_dtype),
+                requires_grad=True,
+            )
+            self.out_proj_weight = Parameter(
+                torch.empty(self.hidden_size, self.hidden_size, dtype=config.params_dtype),
+                requires_grad=True,
+            )
+            if config.perform_initialization:
+                config.init_method(self.in_proj_weight)
+                config.output_layer_init_method(self.out_proj_weight)
+        else:
+            self.in_proj = build_module(
+                submodules.in_proj,
+                self.hidden_size,
+                3 * self.hidden_size,
+                config=config,
+                init_method=config.init_method,
+                gather_output=False,
+                bias=False,
+                skip_bias_add=False,
+                is_expert=False,
+                tp_comm_buffer_name='fc1',
+            )
+            self.out_proj = build_module(
+                submodules.out_proj,
+                self.hidden_size,
+                self.hidden_size,
+                config=config,
+                init_method=config.output_layer_init_method,
+                bias=False,
+                input_is_parallel=True,
+                skip_bias_add=True,
+                is_expert=False,
+                tp_comm_buffer_name='fc2',
+            )
         # Depthwise causal conv; explicit params_dtype so bf16 runs never see a
         # fp32 weight (F.conv1d refuses mixed dtypes; there is no global cast
         # guaranteed before the first forward).
@@ -143,6 +179,13 @@ class CustomGatedShortConvAttention(MegatronModule):
             padding=self.kernel_size - 1,
             dtype=config.params_dtype,
         )
+        if self.tp_size > 1:
+            # Replicated-on-TP parameters need their grads summed across the
+            # TP group (each rank sees a different sequence shard). The
+            # `sequence_parallel` attr is the existing hook filter for
+            # exactly this replicated-weight case (layernorms under SP).
+            for p in (self.in_proj_weight, self.out_proj_weight, self.conv1d.weight):
+                p.sequence_parallel = True
 
     def forward(
         self,
@@ -162,40 +205,66 @@ class CustomGatedShortConvAttention(MegatronModule):
         inference_params=None,
     ):
         # hidden_states: [S, B, H] (megatron local impl) -> [B, S, H]
-        # CP exchange, two modes:
+        # Sequence-shard exchange (CP group, or the TP group under SP — same
+        # rank-order sharding contract), two modes:
         #   gather (baseline): restore the full sequence (_AllGatherSeqForCP),
         #     compute on it, slice this rank's shard back out (bwd zero-pads).
         #   halo: prepend only the left neighbor's last k-1 tokens
         #     (HaloPrefixCat; exact — every output row's conv window is fully
         #     contained). rank 0 has no left neighbor and keeps its shard
         #     as-is: no prefix to trim (pinned by test_cp_halo.py T-H1).
-        cp_halo = self.cp_size > 1 and self.cp_conv_mode == 'halo'
-        if self.cp_size > 1 and not cp_halo:
-            hidden_states = _AllGatherSeqForCP.apply(hidden_states)
+        if self.cp_size > 1:
+            seq_group = mpu.get_context_parallel_group()
+            seq_mode = self.cp_conv_mode
+        elif self.sp_enabled:
+            seq_group = mpu.get_tensor_model_parallel_group()
+            seq_mode = self.cp_conv_mode
+        else:
+            seq_group = None
+            seq_mode = None
+        seq_sharded = seq_group is not None
+        halo_mode = seq_sharded and seq_mode == 'halo'
+        if seq_sharded and not halo_mode:
+            hidden_states = _AllGatherSeqForCP.apply(hidden_states, seq_group)
         prefix = 0
-        if cp_halo:
+        if halo_mode:
             halo = self.kernel_size - 1
             assert halo < hidden_states.shape[0], "conv halo needs shard size > k-1"
-            hidden_states = HaloPrefixCat.apply(hidden_states, halo, mpu.get_context_parallel_group())
-            prefix = halo if mpu.get_context_parallel_rank() > 0 else 0
+            hidden_states = HaloPrefixCat.apply(hidden_states, halo, seq_group)
+            prefix = halo if torch.distributed.get_rank(seq_group) > 0 else 0
         x = hidden_states.transpose(0, 1)
         seq_len = x.shape[1]
 
-        bcx, _ = self.in_proj(x)                    # [B, S, 3H]
+        if self.tp_size > 1:
+            # replicated linear: no ag/rs, no dgrad all-reduce — each rank's
+            # shard computes itself; wgrad goes to main_grad via the fused
+            # path exactly like a ColumnParallelLinear weight would.
+            bcx = linear_with_accum(
+                x, self.in_proj_weight, None,
+                get_args().gradient_accumulation_fusion, False, False,
+            )
+        else:
+            bcx, _ = self.in_proj(x)                 # [B, S, 3H]
         b, c, xg = bcx.chunk(3, dim=-1)              # each [B, S, H]
         bx = (b * xg).transpose(1, 2)                # [B, H, S]
         conv_out = self.conv1d(bx)[..., :seq_len]    # causal: left pad k-1, keep [:S]
         y = c * conv_out.transpose(1, 2)             # [B, S, H]
 
-        out = self.out_proj(y)
+        if self.tp_size > 1:
+            out = (linear_with_accum(
+                y, self.out_proj_weight, None,
+                get_args().gradient_accumulation_fusion, False, False,
+            ), None)
+        else:
+            out = self.out_proj(y)
         out0 = out[0]
-        if cp_halo:
+        if halo_mode:
             if prefix:
                 out0 = out0[:, prefix:]
-        elif self.cp_size > 1:
-            shard = out0.shape[1] // self.cp_size
-            cp_rank = mpu.get_context_parallel_rank()
-            out0 = out0[:, cp_rank * shard:(cp_rank + 1) * shard]
+        elif seq_sharded:
+            shard = out0.shape[1] // torch.distributed.get_world_size(seq_group)
+            rank = torch.distributed.get_rank(seq_group)
+            out0 = out0[:, rank * shard:(rank + 1) * shard]
         return (out0.transpose(0, 1), out[1])
 
 
