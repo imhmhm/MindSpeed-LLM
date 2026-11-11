@@ -51,6 +51,7 @@ EXTRA=(micro-batch-size=$MBS global-batch-size=$GBS
        cp-conv-mode=halo cp-swa-mode=halo)
 case "$GQA" in
   g4) : ;;
+  g2) EXTRA+=(num-query-groups=2) ;;
   g8) EXTRA+=(num-query-groups=8) ;;
   *) echo "bad gqa $GQA"; exit 2 ;;
 esac
