@@ -39,6 +39,7 @@ ROUND=${2:-r1}
 LEN=${3:-128k}
 case "$LEN" in
   128k) SEQ=131072 ;;
+  256k) SEQ=262144 ;;
   64k)  SEQ=65536 ;;
   *) echo "bad len $LEN"; exit 2 ;;
 esac
@@ -65,7 +66,7 @@ run_dir=$RUN_ROOT/longseq${LEN}_cp4_${GQA}_${ROUND}
 log=$run_dir/train.log
 mkdir -p $run_dir
 
-MASTER_PORT=60495 timeout 3000 python wisemlops/launch.py \
+MASTER_PORT=60495 timeout 3600 python wisemlops/launch.py \
     --config wisemlops/configs/s1v2_d1_14l_pretrain.yaml \
     mount_dataset_mtp_task=$MTP_DATASET_HOME \
     mount_dataset_ml_data=$ML_DATA_HOME \

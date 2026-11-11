@@ -45,6 +45,7 @@ case "$LEN" in
        # dp4 ran MBS1 GBS4 (anchor 913.7 ms), cp4 ran MBS4 GBS4 (DP=1).
        case "$ARM" in cp4) MBS=4 ;; dp4) MBS=1 ;; esac ;;
   64k) SEQ=65536; MBS=1; GBS=4; ITERS=30 ;;
+  256k) SEQ=262144; MBS=1; GBS=4; ITERS=30 ;;
   *) echo "bad len $LEN"; exit 2 ;;
 esac
 
@@ -56,7 +57,7 @@ case "$ARM" in
   *) echo "bad arm $ARM"; exit 2 ;;
 esac
 case "$ROUND" in
-  r2) [ "$LEN" = 64k ] && EXTRA+=(recompute-granularity=full recompute-method=uniform recompute-num-layers=1) ;;
+  r2) { [ "$LEN" = 64k ] || [ "$LEN" = 256k ]; } && EXTRA+=(recompute-granularity=full recompute-method=uniform recompute-num-layers=1) ;;
   r1|'') : ;;
   *) echo "bad round $ROUND"; exit 2 ;;
 esac
@@ -65,7 +66,7 @@ run_dir=$RUN_ROOT/longseq${LEN}_a0_${ARM}${ROUND:+_${ROUND}}
 log=$run_dir/train.log
 mkdir -p $run_dir
 
-MASTER_PORT=60494 timeout 2400 python wisemlops/launch.py \
+MASTER_PORT=60494 timeout 3600 python wisemlops/launch.py \
     --config wisemlops/configs/s1v2_d1_14l_pretrain.yaml \
     mount_dataset_mtp_task=$MTP_DATASET_HOME \
     mount_dataset_ml_data=$ML_DATA_HOME \
