@@ -6,8 +6,9 @@
 ## ladder doubles MBS from a known-good start until OOM, then reports every
 ## successful run; the last line per combo is the fill-HBM point.
 ##   GBS rule (no grad accumulation): dp4 -> GBS=4*MBS ; cp4 -> GBS=MBS (DP=1).
-##   Round per length = the tier's known-best round (32K r2 / 64K c1-a0 r1,
-##   d1 r2 / 128K+ r2), same two-round discipline as all prior arms.
+##   PROTOCOL (user directive 11-12): ladder is ALWAYS r1 (no recompute);
+##   recompute is only a fallback when r1 mbs1 itself OOMs (pass
+##   ROUND_OVERRIDE=r2 <single mbs>) — r2 above the r1 ceiling cannot gain.
 ## Usage: bash webstudio_maxmbs_ab.sh <tier:s1|s2> <grp:a0|d1|c1> <len> <arm> <mbs...>
 ##   e.g. bash webstudio_maxmbs_ab.sh s2 a0 4k dp4 8 16
 ## Env knobs: ASCEND_RT_VISIBLE_DEVICES (default 4,5,6,7; other group uses
@@ -79,16 +80,11 @@ case "$TIER" in
   *) echo "bad tier"; exit 2 ;;
 esac
 
-# round per (tier,grp,len): the known-best round from the MBS1 matrices.
-# s2 base-skeleton recompute boundaries are UNKNOWN (mhclite-derived rows are
-# void) — probe with ROUND_OVERRIDE=r1 first at each new length.
-ROUND=r2
-case "$LEN" in
-  4k) ROUND=r1 ;;
-  64k) if [ "$TIER" = s1 ]; then ROUND=r1; elif [ "$GRP" = d1 ]; then ROUND=r2; else ROUND=r1; fi ;;
-  128k) [ "$TIER" = s1 ] && ROUND=r1 ;;   # 0.28B d1 128K ran recompute-free (19797)
-esac
-ROUND=${ROUND_OVERRIDE:-$ROUND}
+# Round policy (user directive 11-12): the ladder itself is ALWAYS r1 (no
+# recompute) — that is what "max MBS" means. r2 is a scenario-1 FALLBACK ONLY
+# (r1 mbs1 OOMs at this length+arm): run it as an explicit single point via
+# ROUND_OVERRIDE=r2. Never ladder r2 above the r1 ceiling — no possible gain.
+ROUND=${ROUND_OVERRIDE:-r1}
 
 case "$ARM" in
   cp4) # halo conv/swa modes require a hybrid_layer_pattern ( MindsSpeed assert);
