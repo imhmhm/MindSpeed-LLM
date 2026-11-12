@@ -1,0 +1,135 @@
+#!/bin/bash
+## Max-MBS (fill-HBM) throughput ladder for the s1 (0.28B) and s2 (0.56B) tiers.
+## Motivation (11-12(2) audit): short-seq arms at MBS1 are dominated by the
+## ~0.7s/iter fixed cost (muon step + allreduce + launch), so the fair number
+## is the throughput at the LARGEST MBS that fits HBM at each length. This
+## ladder doubles MBS from a known-good start until OOM, then reports every
+## successful run; the last line per combo is the fill-HBM point.
+##   GBS rule (no grad accumulation): dp4 -> GBS=4*MBS ; cp4 -> GBS=MBS (DP=1).
+##   Round per length = the tier's known-best round (32K r2 / 64K c1-a0 r1,
+##   d1 r2 / 128K+ r2), same two-round discipline as all prior arms.
+## Usage: bash webstudio_maxmbs_ab.sh <tier:s1|s2> <grp:a0|d1|c1> <len> <arm> <mbs...>
+##   e.g. bash webstudio_maxmbs_ab.sh s2 a0 4k dp4 8 16
+set -u
+source /usr/local/Ascend/cann/set_env.sh 2>/dev/null || true
+
+CODE_DIR=/home/ma-user/work/dataset/huashan_zhh_wulan_turbo/github/MindSpeed-LLM
+cd $CODE_DIR
+export PYTHONPATH=$CODE_DIR:$PYTHONPATH
+export MA_NUM_GPUS=4   # resolve_cluster probes physical 8 without this (11-12(2) trap)
+
+export HCCL_CONNECT_TIMEOUT=1800
+export CPU_AFFINITY_CONF=1
+export TASK_QUEUE_ENABLE=2
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export NPU_ASD_ENABLE=0
+export MIND_SPEED_LOG_LEVEL=ERROR
+export USE_OBS=0
+
+MTP_DATASET_HOME=$HOME/work/dataset/huashan_zhh_wulan_pfs
+ML_DATA_HOME=$HOME/work/dataset/warmup_huashan_zhh_wulan_pfs/ml_data
+RUN_ROOT=$HOME/work/dataset/huashan_zhh_wulan_turbo/structure/runs
+
+DATA_MIX="[1, 'dclm_top10/dclm_top_0_text', 1, 'siye_zh_edu_4p_combin/all_r13_b9_4plus_v0_text', 1, 'stack_edu/stack_edu_all_text', 0.4, 'megamath/megamath_web_0_text', 0.4, 'megamath/megamath_web_1_text', 0.05, 'data_contamination_strict/exams_zh_clean_text', 0.1, 'data_contamination_strict/siye_exams_zh_new_clean_text', 0.05, 'data_contamination_strict/siye_exams_en_wony_clean_text',]"
+
+TIER=${1:?s1|s2}
+GRP=${2:?a0|d1|c1}
+LEN=${3:?len}
+ARM=${4:?dp4|cp4}
+shift 4
+MBS_LIST="$*"
+
+case "$LEN" in
+  4k)   SEQ=4096;   ITERS=30; RTO=3600 ;;
+  32k)  SEQ=32768;  ITERS=30; RTO=4800 ;;
+  64k)  SEQ=65536;  ITERS=30; RTO=5400 ;;
+  128k) SEQ=131072; ITERS=30; RTO=7200 ;;
+  256k) SEQ=262144; ITERS=30; RTO=9600 ;;
+  *) echo "bad len"; exit 2 ;;
+esac
+
+# per-tier config + group overrides + the round dictated by prior arms.
+# Warmup override is per-tier: s1 yaml carries lr-warmup-iters (1024) and s2
+# yaml carries lr-warmup-fraction — mixing in the other key trips megatron's
+# "can only specify one" assert, which the first s1 ladder round hit on every
+# row (misread as OOM until the traceback was checked).
+GRP_EXTRA=()
+WARMUP=()
+case "$TIER" in
+  s1) CONFIG=wisemlops/configs/s1v2_d1_14l_pretrain.yaml
+      WARMUP=(lr-warmup-iters=5)
+      case "$GRP" in
+        d1) : ;;                       # yaml IS d1_14l (ccfcscfcscfcsc, ffn 3456)
+        a0) GRP_EXTRA+=(hybrid-layer-pattern=ffffffffffffff) ;;  # 14 x f
+        *) echo "bad grp"; exit 2 ;;
+      esac ;;
+  s2) CONFIG=wisemlops/configs/ailab_slm_mhclite_0_5b_pretrain.yaml
+      WARMUP=(lr-warmup-fraction=0.167)
+      case "$GRP" in
+        a0) : ;;
+        c1) GRP_EXTRA+=(sliding-window=1024 hybrid-layer-pattern=sssfsssfsssfsssfsssfsssfsssf) ;;
+        d1) GRP_EXTRA+=(sliding-window=256 hybrid-layer-pattern=ccfcscccfcscccfcscccfcscccfc conv-kernel-size=7 conv-ffn-hidden-size=5120) ;;
+        *) echo "bad grp"; exit 2 ;;
+      esac ;;
+  *) echo "bad tier"; exit 2 ;;
+esac
+
+# round per (tier,grp,len): the known-best round from the MBS1 matrices
+ROUND=r2
+case "$LEN" in
+  4k) ROUND=r1 ;;
+  64k) if [ "$TIER" = s1 ]; then ROUND=r1; elif [ "$GRP" = d1 ]; then ROUND=r2; else ROUND=r1; fi ;;
+  128k) [ "$TIER" = s1 ] && ROUND=r1 ;;   # 0.28B d1 128K ran recompute-free (19797)
+esac
+
+case "$ARM" in
+  cp4) PARALLEL=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo cp-conv-mode=halo cp-swa-mode=halo) ;;
+  dp4) PARALLEL=(context-parallel-size=1) ;;
+  *) echo "bad arm"; exit 2 ;;
+esac
+RC_EXTRA=()
+[ "$ROUND" = r2 ] && RC_EXTRA=(recompute-granularity=full recompute-method=uniform recompute-num-layers=1)
+
+for MBS in $MBS_LIST; do
+  if [ "$ARM" = dp4 ]; then GBS=$((4*MBS)); else GBS=$MBS; fi
+  run_dir=$RUN_ROOT/maxmbs_${TIER}_${GRP}_${ARM}_${ROUND}_${LEN}_mbs${MBS}
+  log=$run_dir/train.log
+  mkdir -p $run_dir
+
+  MASTER_PORT=60498 timeout $RTO python wisemlops/launch.py \
+      --config $CONFIG \
+      mount_dataset_mtp_task=$MTP_DATASET_HOME \
+      mount_dataset_ml_data=$ML_DATA_HOME \
+      data_prefixes_and_weights="$DATA_MIX" \
+      copy_data_to_cache=true \
+      data-cache-path=$RUN_ROOT/data_cache \
+      seq-length=$SEQ \
+      max-position-embeddings=$SEQ \
+      train-iters=$ITERS \
+      "${WARMUP[@]}" \
+      log-interval=1 \
+      eval-interval=1000 \
+      eval-iters=0 \
+      save-interval=1000 \
+      sync_ckpt.enable=false \
+      enable_swanlab=false \
+      enable_tensorboard=false \
+      micro-batch-size=$MBS \
+      global-batch-size=$GBS \
+      "${GRP_EXTRA[@]}" "${PARALLEL[@]}" "${RC_EXTRA[@]}" \
+      > >(tee $log) 2>&1
+  rc=$?
+
+  n=$(grep -cE "iteration +[0-9]+/ +${ITERS}" $log 2>/dev/null || true)
+  if [ "$n" -ge "$ITERS" ]; then
+    grep -oE "iteration +[0-9]+/ +${ITERS} \|.*elapsed time per iteration \(ms\): [0-9.]+" $log \
+      | awk '{for(i=1;i<=NF;i++) if($i=="(ms):"){ms=$(i+1); it=substr($2,1,index($2,"/")-1)+0; if(it>=10) print ms}}' \
+      | sort -n | awk -v gbs=$GBS -v seq=$SEQ -v t=$TIER -v g=$GRP -v arm=$ARM -v r=$ROUND -v mbs=$MBS \
+        '{a[NR]=$1} END{if(NR%2) x=a[(NR+1)/2]; else x=(a[NR/2]+a[NR/2+1])/2; printf "MAXMBS %s %s %s_%s mbs=%s gbs=%s med_ms=%.1f tok_per_s_per_npu=%.0f\n", t, g, arm, r, mbs, gbs, x, gbs*seq*1000/x/4}'
+    rm -rf /cache/outputs/ckpt/mcore/webstudio_2611*_ailab_slm_mhclite__ /cache/outputs/ckpt/mcore/webstudio_2611*__s1v2* 2>/dev/null
+  else
+    echo "MAXMBS $TIER $GRP ${ARM}_${ROUND} mbs=$MBS OOM_OR_FAIL(rc=$rc iters=$n)"
+    grep -m1 -E "^AssertionError|^RuntimeError" $log 2>/dev/null | sed 's/^/  ROOT: /'
+    break   # stop the ladder: larger MBS will not fit either
+  fi
+done
