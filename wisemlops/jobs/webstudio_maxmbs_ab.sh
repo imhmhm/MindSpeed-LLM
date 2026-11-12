@@ -118,7 +118,9 @@ SAVE_INTERVAL=1000
 
 for MBS in $MBS_LIST; do
   if [ "$ARM" = dp4 ]; then GBS=$((4*MBS)); else GBS=$MBS; fi
-  run_dir=$RUN_ROOT/maxmbs_${TIER}_${GRP}_${ARM}_${ROUND}_${LEN}_mbs${MBS}
+  ARM_DIR=${ARM}${TAG:+_${TAG}}   # TAG suffixes run dirs (e.g. TAG=halo keeps
+  # plain-ulysses and halo A/B runs side by side; empty = legacy naming)
+  run_dir=$RUN_ROOT/maxmbs_${TIER}_${GRP}_${ARM_DIR}_${ROUND}_${LEN}_mbs${MBS}
   log=$run_dir/train.log
   mkdir -p $run_dir
 
@@ -150,15 +152,15 @@ for MBS in $MBS_LIST; do
   if [ "$n" -ge "$ITERS" ]; then
     grep -oE "iteration +[0-9]+/ +${ITERS} \|.*elapsed time per iteration \(ms\): [0-9.]+" $log \
       | awk '{for(i=1;i<=NF;i++) if($i=="(ms):"){ms=$(i+1); it=substr($2,1,index($2,"/")-1)+0; if(it>=10) print ms}}' \
-      | sort -n | awk -v gbs=$GBS -v seq=$SEQ -v t=$TIER -v g=$GRP -v arm=$ARM -v r=$ROUND -v mbs=$MBS \
-        '{a[NR]=$1} END{if(NR%2) x=a[(NR+1)/2]; else x=(a[NR/2]+a[NR/2+1])/2; printf "MAXMBS %s %s %s_%s mbs=%s gbs=%s med_ms=%.1f tok_per_s_per_npu=%.0f\n", t, g, arm, r, mbs, gbs, x, gbs*seq*1000/x/4}'
+      | sort -n | awk -v gbs=$GBS -v seq=$SEQ -v t=$TIER -v g=$GRP -v arm_dir=$ARM_DIR -v r=$ROUND -v mbs=$MBS \
+        '{a[NR]=$1} END{if(NR%2) x=a[(NR+1)/2]; else x=(a[NR/2]+a[NR/2+1])/2; printf "MAXMBS %s %s %s_%s mbs=%s gbs=%s med_ms=%.1f tok_per_s_per_npu=%.0f\n", t, g, arm_dir, r, mbs, gbs, x, gbs*seq*1000/x/4}'
     if [ "${KEEP_CKPT:-0}" != 1 ]; then
       ts=$(grep -oE "job_timestamp: [0-9_]+" $log | tail -1 | awk "{print \$2}")
       if [ -n "$ts" ]; then rm -rf /cache/outputs/ckpt/mcore/webstudio_${ts}* 2>/dev/null
       else echo "  NOTE: no job_timestamp in log — ckpt dir left in place, clean manually"; fi
     fi
   else
-    echo "MAXMBS $TIER $GRP ${ARM}_${ROUND} mbs=$MBS OOM_OR_FAIL(rc=$rc iters=$n)"
+    echo "MAXMBS $TIER $GRP ${ARM_DIR}_${ROUND} mbs=$MBS OOM_OR_FAIL(rc=$rc iters=$n)"
     grep -m1 -E "^AssertionError|^RuntimeError" $log 2>/dev/null | sed 's/^/  ROOT: /'
     break   # stop the ladder: larger MBS will not fit either
   fi
