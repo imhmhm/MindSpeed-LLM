@@ -95,6 +95,9 @@ case "$ARM" in
          PARALLEL=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo)
        fi ;;
   dp4) PARALLEL=(context-parallel-size=1) ;;
+  tp4sp) # TP=4 + sequence-parallel (user directive 11-12: theoretically more
+         # HBM-efficient than CP at the lengths where cp4 OOMs). dp=1 -> GBS=MBS.
+         PARALLEL=(tensor-model-parallel-size=4 sequence-parallel=true context-parallel-size=1) ;;
   *) echo "bad arm"; exit 2 ;;
 esac
 RC_EXTRA=()
