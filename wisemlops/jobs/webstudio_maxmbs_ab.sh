@@ -79,7 +79,9 @@ case "$TIER" in
         # against the a0 anchor (565.24M) still gates each group's ladder.
         c1) CONFIG=wisemlops/configs/ailab_slm_0_5b_c1_pretrain.yaml ;;
         d1) CONFIG=wisemlops/configs/ailab_slm_0_5b_d1_pretrain.yaml ;;
-        b1) echo "s2 b1 blocked: GDN value-width compensation not yet re-derived on base skeleton"; exit 2 ;;
+        # b1 re-derived on base skeleton 11-12 (ffn 4144, F*=4146.3): GDN hybrid
+        # via qwen3_next spec + full-attention-interval; param gate still applies.
+        b1) CONFIG=wisemlops/configs/ailab_slm_0_5b_b1_pretrain.yaml ;;
         *) echo "bad grp"; exit 2 ;;
       esac ;;
   *) echo "bad tier"; exit 2 ;;
@@ -92,10 +94,12 @@ esac
 ROUND=${ROUND_OVERRIDE:-r1}
 
 case "$ARM" in
-  cp4) # halo conv/swa modes require a hybrid_layer_pattern (Mindspeed assert);
-       # any config carrying a pattern (all s1 groups; s2 c1/d1 since 11-12(11))
-       # runs halo; only pattern-less skeletons (s2 a0) must run plain ulysses.
-       if [ "$TIER" = s1 ] || { [ "$TIER" = s2 ] && [ "$GRP" != a0 ]; }; then
+  cp4) # halo conv/swa modes require a hybrid_layer_pattern (Mindspeed assert).
+       # Halo group set = configs that CARRY a pattern: all s1 (yaml/GRP_EXTRA)
+       # and s2 c1/d1. Pattern-less groups — s2 a0 (pure attention) and s2 b1
+       # (GDN hybrid via full-attention-interval, no pattern key) — run plain
+       # ulysses.
+       if [ "$TIER" = s1 ] || { [ "$TIER" = s2 ] && [ "$GRP" = c1 -o "$GRP" = d1 ]; }; then
          PARALLEL=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo cp-conv-mode=halo cp-swa-mode=halo)
        else
          PARALLEL=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo)
