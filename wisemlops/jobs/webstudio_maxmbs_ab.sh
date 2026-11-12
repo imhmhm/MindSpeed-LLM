@@ -92,9 +92,10 @@ esac
 ROUND=${ROUND_OVERRIDE:-r1}
 
 case "$ARM" in
-  cp4) # halo conv/swa modes require a hybrid_layer_pattern ( MindsSpeed assert);
-       # pure-attention skeletons (s2 base a0) must run plain ulysses.
-       if [ "$TIER" = s1 ]; then   # s1 configs all carry hybrid patterns (yaml or GRP_EXTRA)
+  cp4) # halo conv/swa modes require a hybrid_layer_pattern (Mindspeed assert);
+       # any config carrying a pattern (all s1 groups; s2 c1/d1 since 11-12(11))
+       # runs halo; only pattern-less skeletons (s2 a0) must run plain ulysses.
+       if [ "$TIER" = s1 ] || { [ "$TIER" = s2 ] && [ "$GRP" != a0 ]; }; then
          PARALLEL=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo cp-conv-mode=halo cp-swa-mode=halo)
        else
          PARALLEL=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo)
