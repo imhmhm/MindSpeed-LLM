@@ -5,7 +5,6 @@
 ##   c1 [s,s,s,f]x7 W1024: swa==attn params (mask variant) -> naturally iso.
 ##   d1 [ccfcsc]x4+ccfc (19c/5f/4s) conv-ffn 4435: block-exact compensation
 ##   (F* = 4096 + 1041408/3072 = 4435; 0.28B's 4480 would be +0.475% here).
-model_name: ailab_slm_0_5b____v2
 spec: [mindspeed_llm.tasks.models.spec.qwen3_spec, layer_spec]
 hybrid-layer-pattern: sssfsssfsssfsssfsssfsssfsssfss
 sliding-window: 1024
