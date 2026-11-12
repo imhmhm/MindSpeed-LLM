@@ -1,8 +1,10 @@
 ## s2 b1 GDN hybrid on BASE skeleton (ailab_slm 0.5B, iso-param re-derived 11-12).
 ## qwen3_next spec; full-attention-interval=3 -> layers 3,6,..,27 full (9f+19l).
-## iso-param: ffn 4096->4144 (F*=4146.3, -0.025% vs a0 ckpt; derivation:
-## structure/scripts/param_calc_s2bcd.py [b1] block). In-body overrides:
-## num-query-groups 4->2, rotary-base 100000->10000.
+## iso-param: ffn 4096->3920 (F*=3926.6, -0.104%; q_proj is x2 nq*d in
+## this fork -> full-attn core heavier than a0 attn; derivation:
+## param_calc_s2bcd.py [b1]. no-enable-linear-qkv is REQUIRED (fork
+## self_attention_init builds linear_qkv unless the no- flag is set).
+## In-body overrides: num-query-groups 4->2, rotary-base 100000->10000.
 spec: [mindspeed_llm.tasks.models.spec.qwen3_next_spec, layer_spec]
 full-attention-interval: 3
 mamba-d-conv: 4
@@ -14,7 +16,7 @@ linear-num-key-heads: 4
 linear-value-head-dim: 256
 linear-num-value-heads: 4
 partial-rotary-factor: 0.25
-enable-linear-qkv: false
+no-enable-linear-qkv: true
 loss-compute-mode: default
 loss-chunk-size: 1024
 ## ============ launch args for platform adaptor ============
@@ -84,7 +86,7 @@ num-attention-heads: 16
 kv-channels: 128
 num-layers: 28
 hidden-size: 1024
-ffn-hidden-size: 4144
+ffn-hidden-size: 3920
 scale-emb: 32
 swiglu: true
 use-fused-swiglu: true
