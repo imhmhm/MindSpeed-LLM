@@ -6,7 +6,7 @@
 ##   d1 [ccfcsc]x4+ccfc (19c/5f/4s) conv-ffn 4435: block-exact compensation
 ##   (F* = 4096 + 1041408/3072 = 4435; 0.28B's 4480 would be +0.475% here).
 spec: [mindspeed_llm.tasks.models.spec.qwen3_spec, layer_spec]
-hybrid-layer-pattern: sssfsssfsssfsssfsssfsssfsssfss
+hybrid-layer-pattern: sssfsssfsssfsssfsssfsssfsssf
 sliding-window: 1024
 entry: pretrain_gpt.py
 model_name: ailab_slm_0_5b____v2
