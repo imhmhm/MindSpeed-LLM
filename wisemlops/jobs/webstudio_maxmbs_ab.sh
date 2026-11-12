@@ -10,6 +10,10 @@
 ##   d1 r2 / 128K+ r2), same two-round discipline as all prior arms.
 ## Usage: bash webstudio_maxmbs_ab.sh <tier:s1|s2> <grp:a0|d1|c1> <len> <arm> <mbs...>
 ##   e.g. bash webstudio_maxmbs_ab.sh s2 a0 4k dp4 8 16
+## Env knobs: ASCEND_RT_VISIBLE_DEVICES (default 4,5,6,7; other group uses
+##   0,1,2,3), MASTER_PORT (default 60498; parallel groups must differ),
+##   ROUND_OVERRIDE (r1|r2, beats the built-in round table), KEEP_CKPT=1
+##   (save+keep a final ckpt for param_check).
 set -u
 source /usr/local/Ascend/cann/set_env.sh 2>/dev/null || true
 
@@ -17,7 +21,8 @@ CODE_DIR=/home/ma-user/work/dataset/huashan_zhh_wulan_turbo/github/MindSpeed-LLM
 cd $CODE_DIR
 export PYTHONPATH=$CODE_DIR:$PYTHONPATH
 export MA_NUM_GPUS=4   # resolve_cluster probes physical 8 without this (11-12(2) trap)
-export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7  # protocol cards; fresh shells fall back to 0-3 (11-12(3))
+export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-4,5,6,7}  # two-group 8-card runs pin their half
+MASTER_PORT=${MASTER_PORT:-60498}
 
 export HCCL_CONNECT_TIMEOUT=1800
 export CPU_AFFINITY_CONF=1
@@ -64,24 +69,26 @@ case "$TIER" in
         a0) GRP_EXTRA+=(hybrid-layer-pattern=ffffffffffffff) ;;  # 14 x f
         *) echo "bad grp"; exit 2 ;;
       esac ;;
-  s2) CONFIG=wisemlops/configs/ailab_slm_mhclite_0_5b_pretrain.yaml
+  s2) CONFIG=wisemlops/configs/ailab_slm_0_5b_pretrain.yaml   # BASE ailab_slm (user-authored 11-12); mhclite yaml retired for s2 after 11-12(4)
       WARMUP=(lr-warmup-fraction=0.167)
       case "$GRP" in
         a0) : ;;
-        c1) GRP_EXTRA+=(sliding-window=1024 hybrid-layer-pattern=sssfsssfsssfsssfsssfsssfsssf) ;;
-        d1) GRP_EXTRA+=(sliding-window=256 hybrid-layer-pattern=ccfcscccfcscccfcscccfcscccfc conv-kernel-size=7 conv-ffn-hidden-size=5120) ;;
+        c1|d1) echo "s2 $GRP blocked: iso-param extras (conv-ffn compensation, layer patterns) were derived on the mhclite skeleton — re-derive on base skeleton + param_check first"; exit 2 ;;
         *) echo "bad grp"; exit 2 ;;
       esac ;;
   *) echo "bad tier"; exit 2 ;;
 esac
 
-# round per (tier,grp,len): the known-best round from the MBS1 matrices
+# round per (tier,grp,len): the known-best round from the MBS1 matrices.
+# s2 base-skeleton recompute boundaries are UNKNOWN (mhclite-derived rows are
+# void) — probe with ROUND_OVERRIDE=r1 first at each new length.
 ROUND=r2
 case "$LEN" in
   4k) ROUND=r1 ;;
   64k) if [ "$TIER" = s1 ]; then ROUND=r1; elif [ "$GRP" = d1 ]; then ROUND=r2; else ROUND=r1; fi ;;
   128k) [ "$TIER" = s1 ] && ROUND=r1 ;;   # 0.28B d1 128K ran recompute-free (19797)
 esac
+ROUND=${ROUND_OVERRIDE:-$ROUND}
 
 case "$ARM" in
   cp4) PARALLEL=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo cp-conv-mode=halo cp-swa-mode=halo) ;;
@@ -91,13 +98,20 @@ esac
 RC_EXTRA=()
 [ "$ROUND" = r2 ] && RC_EXTRA=(recompute-granularity=full recompute-method=uniform recompute-num-layers=1)
 
+# KEEP_CKPT=1: save a final ckpt (iter==ITERS) and keep it — for smoke runs
+# feeding param_check. Default: delete only THIS run's ckpt dir (scoped by the
+# job_timestamp grepped from the run's own log) — two groups now run in
+# parallel on cards 4-7 / 0-3 and a shared glob would race across groups.
+SAVE_INTERVAL=1000
+[ "${KEEP_CKPT:-0}" = 1 ] && SAVE_INTERVAL=$ITERS
+
 for MBS in $MBS_LIST; do
   if [ "$ARM" = dp4 ]; then GBS=$((4*MBS)); else GBS=$MBS; fi
   run_dir=$RUN_ROOT/maxmbs_${TIER}_${GRP}_${ARM}_${ROUND}_${LEN}_mbs${MBS}
   log=$run_dir/train.log
   mkdir -p $run_dir
 
-  MASTER_PORT=60498 timeout $RTO python wisemlops/launch.py \
+  MASTER_PORT=$MASTER_PORT timeout $RTO python wisemlops/launch.py \
       --config $CONFIG \
       mount_dataset_mtp_task=$MTP_DATASET_HOME \
       mount_dataset_ml_data=$ML_DATA_HOME \
@@ -111,7 +125,7 @@ for MBS in $MBS_LIST; do
       log-interval=1 \
       eval-interval=1000 \
       eval-iters=0 \
-      save-interval=1000 \
+      save-interval=$SAVE_INTERVAL \
       sync_ckpt.enable=false \
       enable_swanlab=false \
       enable_tensorboard=false \
@@ -127,7 +141,11 @@ for MBS in $MBS_LIST; do
       | awk '{for(i=1;i<=NF;i++) if($i=="(ms):"){ms=$(i+1); it=substr($2,1,index($2,"/")-1)+0; if(it>=10) print ms}}' \
       | sort -n | awk -v gbs=$GBS -v seq=$SEQ -v t=$TIER -v g=$GRP -v arm=$ARM -v r=$ROUND -v mbs=$MBS \
         '{a[NR]=$1} END{if(NR%2) x=a[(NR+1)/2]; else x=(a[NR/2]+a[NR/2+1])/2; printf "MAXMBS %s %s %s_%s mbs=%s gbs=%s med_ms=%.1f tok_per_s_per_npu=%.0f\n", t, g, arm, r, mbs, gbs, x, gbs*seq*1000/x/4}'
-    rm -rf /cache/outputs/ckpt/mcore/webstudio_2611*_ailab_slm_mhclite__ /cache/outputs/ckpt/mcore/webstudio_2611*__s1v2* 2>/dev/null
+    if [ "${KEEP_CKPT:-0}" != 1 ]; then
+      ts=$(grep -oE "job_timestamp: [0-9_]+" $log | tail -1 | awk "{print \$2}")
+      if [ -n "$ts" ]; then rm -rf /cache/outputs/ckpt/mcore/webstudio_${ts}* 2>/dev/null
+      else echo "  NOTE: no job_timestamp in log — ckpt dir left in place, clean manually"; fi
+    fi
   else
     echo "MAXMBS $TIER $GRP ${ARM}_${ROUND} mbs=$MBS OOM_OR_FAIL(rc=$rc iters=$n)"
     grep -m1 -E "^AssertionError|^RuntimeError" $log 2>/dev/null | sed 's/^/  ROOT: /'
