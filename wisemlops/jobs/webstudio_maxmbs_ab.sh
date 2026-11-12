@@ -74,7 +74,12 @@ case "$TIER" in
       WARMUP=(lr-warmup-fraction=0.167)
       case "$GRP" in
         a0) : ;;
-        c1|d1) echo "s2 $GRP blocked: iso-param extras (conv-ffn compensation, layer patterns) were derived on the mhclite skeleton — re-derive on base skeleton + param_check first"; exit 2 ;;
+        # b/c/d re-derived on the BASE skeleton 11-12 (commit 8dca9463):
+        # pattern + conv-ffn live in the per-group yaml; param_check smoke
+        # against the a0 anchor (565.24M) still gates each group's ladder.
+        c1) CONFIG=wisemlops/configs/ailab_slm_0_5b_c1_pretrain.yaml ;;
+        d1) CONFIG=wisemlops/configs/ailab_slm_0_5b_d1_pretrain.yaml ;;
+        b1) echo "s2 b1 blocked: GDN value-width compensation not yet re-derived on base skeleton"; exit 2 ;;
         *) echo "bad grp"; exit 2 ;;
       esac ;;
   *) echo "bad tier"; exit 2 ;;
