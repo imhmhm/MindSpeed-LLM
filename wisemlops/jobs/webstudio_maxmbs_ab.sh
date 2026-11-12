@@ -91,7 +91,13 @@ esac
 ROUND=${ROUND_OVERRIDE:-$ROUND}
 
 case "$ARM" in
-  cp4) PARALLEL=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo cp-conv-mode=halo cp-swa-mode=halo) ;;
+  cp4) # halo conv/swa modes require a hybrid_layer_pattern ( MindsSpeed assert);
+       # pure-attention skeletons (s2 base a0) must run plain ulysses.
+       if [ "$TIER" = s1 ]; then   # s1 configs all carry hybrid patterns (yaml or GRP_EXTRA)
+         PARALLEL=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo cp-conv-mode=halo cp-swa-mode=halo)
+       else
+         PARALLEL=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo)
+       fi ;;
   dp4) PARALLEL=(context-parallel-size=1) ;;
   *) echo "bad arm"; exit 2 ;;
 esac
