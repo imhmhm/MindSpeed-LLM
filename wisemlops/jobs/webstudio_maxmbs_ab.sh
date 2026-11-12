@@ -17,6 +17,7 @@ CODE_DIR=/home/ma-user/work/dataset/huashan_zhh_wulan_turbo/github/MindSpeed-LLM
 cd $CODE_DIR
 export PYTHONPATH=$CODE_DIR:$PYTHONPATH
 export MA_NUM_GPUS=4   # resolve_cluster probes physical 8 without this (11-12(2) trap)
+export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7  # protocol cards; fresh shells fall back to 0-3 (11-12(3))
 
 export HCCL_CONNECT_TIMEOUT=1800
 export CPU_AFFINITY_CONF=1
