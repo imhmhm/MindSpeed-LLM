@@ -19,9 +19,12 @@ experiments/structure/tests/test_hybrid_pattern_conv.py).
 from dataclasses import dataclass
 from typing import Union
 
+import os
+
 import torch
 import torch.distributed
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from megatron.core.transformer import ModuleSpec, build_module
 from megatron.core.transformer.module import MegatronModule
@@ -35,6 +38,25 @@ from megatron.core.tensor_parallel.layers import (
 from megatron.training import get_args
 
 from mindspeed_llm.core.context_parallel.halo_exchange import HaloPrefixCat
+
+# CONV_INTERIOR_RECOMPUTE=1 (11-13): wrap the conv interior (gate -> dwconv ->
+# gate) in torch.utils.checkpoint so backward recomputes bx/conv_out instead
+# of retaining them. Block-level bench (structure/scripts/bench_conv_block_
+# npu.py): saves 2H/token/layer of retained activation (134MB per layer at
+# B8/S4K/h1024) for ~+1.3% iter time — the lever that unblocks the d-group
+# 4K mbs8 logits wall (conv layers hold ~2.4GiB more activations than attn
+# at mbs8). Forward math unchanged (checkpoint reruns the same ops); default
+# OFF so all ladder numbers stay reproducible until the A/B is admitted.
+_INTERIOR_RECOMPUTE = os.environ.get("CONV_INTERIOR_RECOMPUTE", "0") == "1"
+
+
+def _conv_interior(bcx, weight, k):
+    """bcx [B,S,3H] -> y [B,S,H]: chunk-gate, causal depthwise conv, gate."""
+    b, c, xg = bcx.chunk(3, dim=-1)
+    bx = (b * xg).transpose(1, 2)                    # [B,H,S] view
+    conv_out = torch.nn.functional.conv1d(
+        bx, weight, padding=k - 1, groups=bx.shape[1])[..., : bx.shape[2]]
+    return c * conv_out.transpose(1, 2)
 
 
 class _AllGatherSeqForCP(torch.autograd.Function):
@@ -245,10 +267,15 @@ class CustomGatedShortConvAttention(MegatronModule):
             )
         else:
             bcx, _ = self.in_proj(x)                 # [B, S, 3H]
-        b, c, xg = bcx.chunk(3, dim=-1)              # each [B, S, H]
-        bx = (b * xg).transpose(1, 2)                # [B, H, S]
-        conv_out = self.conv1d(bx)[..., :seq_len]    # causal: left pad k-1, keep [:S]
-        y = c * conv_out.transpose(1, 2)             # [B, S, H]
+        if _INTERIOR_RECOMPUTE and torch.is_grad_enabled() and bcx.requires_grad:
+            # same math, recompute-on-backward: frees bx/conv_out (see header)
+            y = checkpoint(_conv_interior, bcx, self.conv1d.weight,
+                           self.kernel_size, use_reentrant=False)
+        else:
+            b, c, xg = bcx.chunk(3, dim=-1)              # each [B, S, H]
+            bx = (b * xg).transpose(1, 2)                # [B, H, S]
+            conv_out = self.conv1d(bx)[..., :seq_len]    # causal: left pad k-1, keep [:S]
+            y = c * conv_out.transpose(1, 2)             # [B, S, H]
 
         if self.tp_size > 1:
             out = (linear_with_accum(
