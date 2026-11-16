@@ -108,6 +108,7 @@ def three_dim_matrix():
         with torch.device('meta'):
             return sum(p.numel() for p in Lfm2ShortConv(cfg, 0).parameters())
     attn_conv7 = conv_attn(7)
+    attn_conv8 = conv_attn(8)   # k8 arm: single k=8; cascade k4k4 arm: 8H/layer — same count
 
     mn = {k: p.numel() for k, p in qwen3_next_model(12, 4096, interval=3, lnv=5).named_parameters()}
     gdn_blk = lsum(mn, 'model.layers.0.linear_attn.')
@@ -119,9 +120,10 @@ def three_dim_matrix():
     def mlp_of(ffn):  # SwiGLU 3 矩阵，斜率 = 3H/ffn单位
         return mlp4096 + 3 * H * (ffn - 4096)
 
-    def assemble(n_conv, n_swa, n_full, n_gdn, conv_ffn=4096):
+    def assemble(n_conv, n_swa, n_full, n_gdn, conv_ffn=4096, attn_conv=None):
+        attn_conv = attn_conv7 if attn_conv is None else attn_conv
         return (emb + final_norm
-                + n_conv * (attn_conv7 + mlp_of(conv_ffn) + norms)
+                + n_conv * (attn_conv + mlp_of(conv_ffn) + norms)
                 + (n_swa + n_full) * (attn_gqa + mlp_of(4096) + norms)
                 + n_gdn * (gdn_blk + mlp_of(4096) + norms_ln))
 
@@ -147,6 +149,11 @@ def three_dim_matrix():
     # layer_types string ccfcscfcscfcscfcscfcscfc (HF config, verified 11-04).
     show('d1t  7c+2s+3f lfm3half conv_ffn4480', assemble(7, 2, 3, 0, conv_ffn=4480))
     show('d2   6c+6s no-global (LFM2)', assemble(6, 6, 0, 0, conv_ffn=4480))
+    # 11-16 cascade arm: two k4 stages (8H/layer, effective kernel 7) and the
+    # k8 single-kernel control (also 8H) — same param count by construction,
+    # counted via the real k=8 Lfm2ShortConv (no hand formula).
+    show('d1-k8  6c(k8)+3s+3f conv_ffn4480', assemble(6, 3, 3, 0, conv_ffn=4480, attn_conv=attn_conv8))
+    show('d1-cas 6c(k4k4)+3s+3f conv_ffn4480', assemble(6, 3, 3, 0, conv_ffn=4480, attn_conv=attn_conv8))
     return '\n'.join(lines)
 
 

@@ -49,6 +49,70 @@ from mindspeed_llm.core.context_parallel.halo_exchange import HaloPrefixCat
 # OFF so all ladder numbers stay reproducible until the A/B is admitted.
 _INTERIOR_RECOMPUTE = os.environ.get("CONV_INTERIOR_RECOMPUTE", "0") == "1"
 
+# --conv-cascade k4k4 (11-16): structure-variant arm — two k=4 stages in
+# place of the single k conv (effective kernel 7 via FIR composition
+# wf[j]=sum_i w1[i]w2[j-i], 8H params/layer vs 7H = +0.003% over d1).
+# Reachable class strictly contains the k7 class; training trajectories
+# differ -> arm loss is NOT directly comparable to a0. Interior math is
+# admission-tested vs the composed single-k7 reference (experiments/
+# structure/conv/test_cascade_short_conv.py, 9/9 CPU). CONV_CASCADE_IMPL=fla
+# switches the two hops to fla-npu k4 kernels under the isolated env
+# (PYTHONPATH + custom OPP + LD_PRELOAD, docs/conv_interior_recompute.md
+# 13.1(10)): chain 0.69-0.78x fwd / 0.56-0.62x full-train vs aclnn k7.
+_CASCADE_IMPL = os.environ.get("CONV_CASCADE_IMPL", "aclnn")
+if _CASCADE_IMPL not in ("aclnn", "fla"):
+    raise AssertionError(f"CONV_CASCADE_IMPL must be aclnn or fla, got '{_CASCADE_IMPL}'")
+if _CASCADE_IMPL == "fla":
+    # The fla-npu stable custom-op binding MUST be imported before any NPU
+    # operator executes in this process: a lazy first import (e.g. from the
+    # autograd forward) AFTER aclnn ops have run leaves the CausalConv1d host
+    # tiling broken for every later call (561002/EZ1008, isolated repro
+    # 11-16). Import eagerly at module load — a misconfigured env then fails
+    # fast at startup instead of mid-run.
+    from fla_npu.ops import ascendc  # noqa: F401,E402
+
+
+class _FlaConv1dK4(torch.autograd.Function):
+    """fla-npu causal_conv1d k=4 as an autograd piece (fn itself has no
+    autograd). Numerics vs fp32 autograd (bench_flanpu_k7_train.py [2]):
+    dx 8e-3 / dw 0.3% — bf16 band. x dim-last [B,S,H], weight (4,H)."""
+
+    @staticmethod
+    def forward(ctx, x, w):
+        from fla_npu.ops import ascendc
+        y = ascendc.causal_conv1d_fn(x, w, None, activation=None)
+        ctx.save_for_backward(x, y, w)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        from fla_npu.ops import ascendc
+        x, y, w = ctx.saved_tensors
+        dx, dw, _, _ = ascendc.npu_causal_conv1d_bwd(
+            x, y, w, dy, activation=0, input_layout="BSND")
+        return dx, dw
+
+
+def _conv_interior_cascade(bcx, w1, w2):
+    """bcx [B,S,3H] -> y [B,S,H]: chunk-gate, causal k4 x2 (aclnn), gate."""
+    b, c, xg = bcx.chunk(3, dim=-1)
+    bx = (b * xg).transpose(1, 2)                    # [B,H,S]
+    S = bx.shape[2]
+    u = torch.nn.functional.conv1d(
+        bx, w1, padding=3, groups=bx.shape[1])[..., :S]
+    c2 = torch.nn.functional.conv1d(
+        u, w2, padding=3, groups=bx.shape[1])[..., :S]
+    return c * c2.transpose(1, 2)
+
+
+def _conv_interior_cascade_fla(bcx, w1, w2):
+    """Same math on fla-npu k4 kernels, dim-last (no transposes)."""
+    b, c, xg = bcx.chunk(3, dim=-1)
+    H = bcx.shape[-1] // 3
+    u = _FlaConv1dK4.apply(b * xg, w1.reshape(H, 4).t().contiguous())
+    c2 = _FlaConv1dK4.apply(u, w2.reshape(H, 4).t().contiguous())
+    return c * c2
+
 
 def _conv_interior(bcx, weight, k):
     """bcx [B,S,3H] -> y [B,S,H]: chunk-gate, causal depthwise conv, gate."""
@@ -192,21 +256,37 @@ class CustomGatedShortConvAttention(MegatronModule):
         # Depthwise causal conv; explicit params_dtype so bf16 runs never see a
         # fp32 weight (F.conv1d refuses mixed dtypes; there is no global cast
         # guaranteed before the first forward).
-        self.conv1d = nn.Conv1d(
-            in_channels=self.hidden_size,
-            out_channels=self.hidden_size,
-            bias=False,
-            kernel_size=self.kernel_size,
-            groups=self.hidden_size,
-            padding=self.kernel_size - 1,
-            dtype=config.params_dtype,
-        )
+        # --conv-cascade k4k4: two k=4 stages instead (self.kernel_size keeps
+        # the EFFECTIVE kernel 7 — halo width and iso-param anchor to it).
+        self.cascade = bool(getattr(args, 'conv_cascade', None))
+        conv_params = ()
+        if self.cascade:
+            self.conv1 = nn.Conv1d(
+                in_channels=self.hidden_size, out_channels=self.hidden_size,
+                bias=False, kernel_size=4, groups=self.hidden_size,
+                padding=3, dtype=config.params_dtype)
+            self.conv2 = nn.Conv1d(
+                in_channels=self.hidden_size, out_channels=self.hidden_size,
+                bias=False, kernel_size=4, groups=self.hidden_size,
+                padding=3, dtype=config.params_dtype)
+            conv_params = (self.conv1.weight, self.conv2.weight)
+        else:
+            self.conv1d = nn.Conv1d(
+                in_channels=self.hidden_size,
+                out_channels=self.hidden_size,
+                bias=False,
+                kernel_size=self.kernel_size,
+                groups=self.hidden_size,
+                padding=self.kernel_size - 1,
+                dtype=config.params_dtype,
+            )
+            conv_params = (self.conv1d.weight,)
         if self.tp_size > 1:
             # Replicated-on-TP parameters need their grads summed across the
             # TP group (each rank sees a different sequence shard). The
             # `sequence_parallel` attr is the existing hook filter for
             # exactly this replicated-weight case (layernorms under SP).
-            for p in (self.in_proj_weight, self.out_proj_weight, self.conv1d.weight):
+            for p in (self.in_proj_weight, self.out_proj_weight, *conv_params):
                 p.sequence_parallel = True
 
     def forward(
@@ -267,7 +347,15 @@ class CustomGatedShortConvAttention(MegatronModule):
             )
         else:
             bcx, _ = self.in_proj(x)                 # [B, S, 3H]
-        if _INTERIOR_RECOMPUTE and torch.is_grad_enabled() and bcx.requires_grad:
+        if self.cascade:
+            interior = (_conv_interior_cascade_fla if _CASCADE_IMPL == "fla"
+                        else _conv_interior_cascade)
+            if _INTERIOR_RECOMPUTE and torch.is_grad_enabled() and bcx.requires_grad:
+                y = checkpoint(interior, bcx, self.conv1.weight,
+                               self.conv2.weight, use_reentrant=False)
+            else:
+                y = interior(bcx, self.conv1.weight, self.conv2.weight)
+        elif _INTERIOR_RECOMPUTE and torch.is_grad_enabled() and bcx.requires_grad:
             # same math, recompute-on-backward: frees bx/conv_out (see header)
             y = checkpoint(_conv_interior, bcx, self.conv1d.weight,
                            self.kernel_size, use_reentrant=False)

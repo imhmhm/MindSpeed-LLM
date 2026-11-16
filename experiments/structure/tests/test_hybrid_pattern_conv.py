@@ -138,6 +138,53 @@ def t1_conv_module_matches_reference():
     print(f"T1 conv mixer == reference PASS (fp32 1e-5 exact, bf16 2e-3; k={K})")
 
 
+def t1b_cascade_module_matches_reference():
+    """--conv-cascade k4k4: CustomGatedShortConvAttention == CascadeShortConv
+    reference with shared weights (production aclnn k4 x2 path)."""
+    from cascade_short_conv import CascadeShortConv, compose_k4k4
+    from gated_short_conv import GatedShortConv
+    from mindspeed_llm.tasks.models.transformer.gated_short_conv_attention import (
+        CustomGatedShortConvAttention, CustomGatedShortConvSubmodules,
+    )
+    from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
+
+    for dtype, tol in [(torch.float32, 1e-5), (torch.bfloat16, 4e-3)]:
+        seed_args(conv_cascade="k4k4")
+        cfg = base_config(H, 4096, dtype)
+        sub = CustomGatedShortConvSubmodules(in_proj=ColumnParallelLinear, out_proj=RowParallelLinear)
+        meg = CustomGatedShortConvAttention(cfg, sub, layer_number=1).to("npu")
+        ref = CascadeShortConv(H, dtype=dtype, device="npu")
+
+        with torch.no_grad():
+            meg.in_proj.weight.copy_(ref.in_proj.weight.to(dtype))
+            meg.conv1.weight.copy_(ref.conv1.weight.to(dtype))
+            meg.conv2.weight.copy_(ref.conv2.weight.to(dtype))
+            meg.out_proj.weight.copy_(ref.out_proj.weight.to(dtype))
+
+        assert tuple(meg.conv1.weight.shape) == (H, 1, 4) and tuple(meg.conv2.weight.shape) == (H, 1, 4)
+        assert meg.kernel_size == K, "cascade must keep the EFFECTIVE kernel (halo anchor)"
+
+        g = torch.Generator(device="cpu").manual_seed(7)
+        x = (0.1 * torch.randn(B, SEQ, H, generator=g)).to("npu").to(dtype)
+
+        y_ref, _ = ref.prefill(x)
+        out, bias = meg(x.transpose(0, 1))
+        assert bias is None and tuple(out.shape) == (SEQ, B, H)
+        assert torch.allclose(out.transpose(0, 1).float(), y_ref.float(), atol=tol), \
+            f"T1b cascade mixer != reference (dtype={dtype})"
+
+        # and the composed kernel reproduces the single-k7 module with wf
+        single = GatedShortConv(H, kernel_size=K, dtype=dtype, device="npu")
+        with torch.no_grad():
+            single.in_proj.weight.copy_(ref.in_proj.weight.to(dtype))
+            single.conv.weight.copy_(compose_k4k4(ref.conv1.weight.to(dtype), ref.conv2.weight.to(dtype)))
+            single.out_proj.weight.copy_(ref.out_proj.weight.to(dtype))
+        y_single, _ = single.prefill(x)
+        assert torch.allclose(out.transpose(0, 1).float(), y_single.float(), atol=tol), \
+            f"T1b cascade != composed single-k7 (dtype={dtype})"
+    print(f"T1b cascade mixer == reference == composed single-k7 PASS (fp32 1e-5, bf16 4e-3)")
+
+
 def t2_pattern_builds_conv_and_per_layer_ffn():
     """A real GPTTransformerBlock with D1_PATTERN builds conv mixers at 'c'
     positions, per-layer FFN only there, and restores config afterwards."""
@@ -203,16 +250,17 @@ def t3_feature_validation():
     )
     feat = HybridLayerPatternFeature()
 
-    def ns(pattern, conv_ffn=None, window=None, k=K, num_layers=None):
+    def ns(pattern, conv_ffn=None, window=None, k=K, num_layers=None, cascade=None):
         return SimpleNamespace(hybrid_layer_pattern=pattern,
                                num_layers=num_layers if num_layers is not None else 12,
                                sliding_window=window, conv_ffn_hidden_size=conv_ffn,
-                               conv_kernel_size=k)
+                               conv_kernel_size=k, conv_cascade=cascade)
 
     feat.validate_args(ns(D1_PATTERN, conv_ffn=4480, window=256))          # ok
     feat.validate_args(ns(D1T_PATTERN, conv_ffn=4480, window=256))        # d1t (LFM3 first half) ok
     feat.validate_args(ns("cscscscscscs", conv_ffn=4480, window=256))     # d2 ok
     feat.validate_args(ns(None))                                          # disabled ok
+    feat.validate_args(ns(D1_PATTERN, conv_ffn=4480, window=256, cascade="k4k4"))  # cascade ok
 
     for bad in [
         ns(D1_PATTERN, conv_ffn=None, window=256),   # 'c' without conv ffn
@@ -220,6 +268,9 @@ def t3_feature_validation():
         ns(D1_PATTERN + "c", conv_ffn=4480, window=256),  # wrong length
         ns("ccg", conv_ffn=4480, window=256),        # unsupported char
         ns("ccc", conv_ffn=4480, window=256, k=1),   # kernel < 2
+        ns(D1_PATTERN, conv_ffn=4480, window=256, cascade="k4k4", k=8),  # cascade needs k7 anchor
+        ns(D1_PATTERN, conv_ffn=4480, window=256, cascade="k5k5"),       # unsupported cascade
+        ns("sfsfsfsfsfsf", window=256, cascade="k4k4"),  # cascade without 'c' layers
     ]:
         try:
             feat.validate_args(bad)
@@ -227,12 +278,13 @@ def t3_feature_validation():
                              f"w={bad.sliding_window}, k={bad.conv_kernel_size}) was accepted")
         except AssertionError:
             pass
-    print("T3 feature validation PASS (d1/d1t/d2 accepted; 5 bad configs rejected)")
+    print("T3 feature validation PASS (d1/d1t/d2/cascade accepted; 8 bad configs rejected)")
 
 
 if __name__ == "__main__":
     torch.npu.set_device(0)
     t1_conv_module_matches_reference()
+    t1b_cascade_module_matches_reference()
     t2_pattern_builds_conv_and_per_layer_ffn()
     t3_feature_validation()
     print("ALL PASS")
