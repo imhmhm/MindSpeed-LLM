@@ -22,9 +22,28 @@ Communication (per call, per tensor):
        left; recv the right neighbor's grad for MY tail and add it in
        (reverse shift). Cost is the p2p latency floor (~0.6ms measured),
        independent of shard size.
+
+HALO_COMM_MODE=ag swaps both shifts for an all-gather of every rank's
+tail-slab (only the left neighbor's slice is consumed; rank 0's slab is
+dead weight it never reads). Bitwise-identical data flows either way, but
+the collective rides HCCL's device-side ring: ~145us vs ~360us per call on
+910B x4 — see structure/docs/halo_overlap_survey.md. Default stays "p2p".
 """
+import os
+
 import torch
 import torch.distributed
+
+_COMM_MODE = None
+
+
+def _comm_mode():
+    global _COMM_MODE
+    if _COMM_MODE is None:
+        _COMM_MODE = os.environ.get("HALO_COMM_MODE", "p2p")
+        assert _COMM_MODE in ("p2p", "ag"), \
+            f"HALO_COMM_MODE must be p2p or ag, got {_COMM_MODE!r}"
+    return _COMM_MODE
 
 
 class HaloPrefixCat(torch.autograd.Function):
@@ -38,8 +57,19 @@ class HaloPrefixCat(torch.autograd.Function):
         size = torch.distributed.get_world_size(group)
         ctx.rank, ctx.size = rank, size
 
+        tail = x_local[-halo_len:]
+        if _comm_mode() == "ag":
+            gathered = torch.empty(
+                size * halo_len, *x_local.shape[1:],
+                dtype=x_local.dtype, device=x_local.device)
+            torch.distributed.all_gather_into_tensor(
+                gathered, tail.contiguous(), group=group)
+            if rank > 0:
+                halo = gathered[(rank - 1) * halo_len: rank * halo_len]
+                return torch.cat([halo, x_local])
+            return x_local
         if rank < size - 1:
-            torch.distributed.send(x_local[-halo_len:].contiguous(), rank + 1, group=group)
+            torch.distributed.send(tail.contiguous(), rank + 1, group=group)
         if rank > 0:
             halo = torch.empty(halo_len, *x_local.shape[1:], dtype=x_local.dtype, device=x_local.device)
             torch.distributed.recv(halo, rank - 1, group=group)
@@ -49,6 +79,25 @@ class HaloPrefixCat(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         halo_len, rank, size, group = ctx.halo_len, ctx.rank, ctx.size, ctx.group
+
+        if _comm_mode() == "ag":
+            if rank == 0:
+                # No halo was consumed: grad_out maps 1:1 onto x_local rows.
+                grad_local = grad_out.clone()
+            else:
+                grad_local = grad_out[halo_len:].clone()
+            # my tail's grad is the right neighbor's head slab: all-gather
+            # every rank's grad_out[:R], take slot rank+1. Slot 0 (rank 0's
+            # head, which is real local grad there, not halo grad) is sent
+            # but never consumed by anyone.
+            heads = torch.empty(
+                size * halo_len, *grad_out.shape[1:],
+                dtype=grad_out.dtype, device=grad_out.device)
+            torch.distributed.all_gather_into_tensor(
+                heads, grad_out[:halo_len].contiguous(), group=group)
+            if rank < size - 1:
+                grad_local[-halo_len:] += heads[(rank + 1) * halo_len: (rank + 2) * halo_len]
+            return grad_local, None, None
 
         if rank == 0:
             # No halo was consumed: grad_out maps 1:1 onto x_local rows.
