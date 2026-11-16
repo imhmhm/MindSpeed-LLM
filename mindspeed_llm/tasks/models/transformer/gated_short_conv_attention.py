@@ -63,13 +63,30 @@ _CASCADE_IMPL = os.environ.get("CONV_CASCADE_IMPL", "aclnn")
 if _CASCADE_IMPL not in ("aclnn", "fla"):
     raise AssertionError(f"CONV_CASCADE_IMPL must be aclnn or fla, got '{_CASCADE_IMPL}'")
 if _CASCADE_IMPL == "fla":
-    # The fla-npu stable custom-op binding MUST be imported before any NPU
-    # operator executes in this process: a lazy first import (e.g. from the
-    # autograd forward) AFTER aclnn ops have run leaves the CausalConv1d host
-    # tiling broken for every later call (561002/EZ1008, isolated repro
-    # 11-16). Import eagerly at module load — a misconfigured env then fails
-    # fast at startup instead of mid-run.
+    # fla-npu CausalConv1d custom op: the binding import AND one benign call
+    # must happen in-process, and the call must land AFTER the whole
+    # pretrain_gpt import chain settles. A call here (mid-chain) does NOT
+    # inoculate — the rest of the chain resets the op host state and the
+    # first training conv then dies with 561002/EZ1008 + GetAttrsInfo tiling
+    # error on 4/4 ranks (11-16 A/B: mid-chain warm 0/1, chain-tail warm via
+    # entry wrapper 2/2 PASS). The inoculating call therefore lives at the
+    # bottom of pretrain_gpt.py (import-chain end) and invokes
+    # _fla_conv_prewarm below. The import-time call here stays as a fail-fast
+    # env check: a misconfigured isolation env crashes at startup, not
+    # mid-run. Tensors are built on CPU from a private generator so the
+    # warm-up touches no global RNG state (arms stay bitwise-comparable).
     from fla_npu.ops import ascendc  # noqa: F401,E402
+
+    def _fla_conv_prewarm():
+        import torch_npu  # noqa: F401,E402  (torch is already npu-aware here)
+
+        g = torch.Generator(device="cpu").manual_seed(20261116)
+        x = torch.randn(1, 8, 64, generator=g, dtype=torch.bfloat16).npu()
+        w = (0.25 * torch.randn(4, 64, generator=g, dtype=torch.float32)).to(torch.bfloat16).npu()
+        ascendc.causal_conv1d_fn(x, w, None, activation=None)
+        torch.npu.synchronize()
+
+    _fla_conv_prewarm()
 
 
 class _FlaConv1dK4(torch.autograd.Function):
