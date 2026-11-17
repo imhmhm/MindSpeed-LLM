@@ -52,8 +52,12 @@ _INTERIOR_RECOMPUTE = os.environ.get("CONV_INTERIOR_RECOMPUTE", "0") == "1"
 # --conv-cascade k4k4 (11-16): structure-variant arm — two k=4 stages in
 # place of the single k conv (effective kernel 7 via FIR composition
 # wf[j]=sum_i w1[i]w2[j-i], 8H params/layer vs 7H = +0.003% over d1).
-# Reachable class strictly contains the k7 class; training trajectories
-# differ -> arm loss is NOT directly comparable to a0. Interior math is
+# Function class is a PROPER SUBSET of the k7 class: every cascade IS some
+# k7 conv (wf = w2*w1), and a full-support k7 kernel is reachable iff its
+# delay polynomial has >=2 real roots (real cubics need one each; exact
+# statement + proofs in structure/docs/conv_cascade_equivalence.md).
+# Training trajectories differ (bilinear reparameterization, 1-dim scale
+# gauge) -> arm loss is NOT directly comparable to a0. Interior math is
 # admission-tested vs the composed single-k7 reference (experiments/
 # structure/conv/test_cascade_short_conv.py, 9/9 CPU). CONV_CASCADE_IMPL=fla
 # switches the two hops to fla-npu k4 kernels under the isolated env
