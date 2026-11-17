@@ -66,7 +66,16 @@ _INTERIOR_RECOMPUTE = os.environ.get("CONV_INTERIOR_RECOMPUTE", "0") == "1"
 _CASCADE_IMPL = os.environ.get("CONV_CASCADE_IMPL", "aclnn")
 if _CASCADE_IMPL not in ("aclnn", "fla"):
     raise AssertionError(f"CONV_CASCADE_IMPL must be aclnn or fla, got '{_CASCADE_IMPL}'")
-if _CASCADE_IMPL == "fla":
+# CONV_SINGLE_IMPL=fla (11-17): engineering replacement of the single-k conv
+# interior by the fork's DIRECT fla-npu kernel (width 5..8 unlocked, fork
+# c50cec1d; W7 train-step microbench 4515us vs aclnn k7 5858us = -23%). Same
+# math, same module weights, same k -> engineering A/B: loss must track the
+# aclnn base arm within bf16 kernel-numerics noise (unlike the cascade arm,
+# a structure variant whose loss is NOT directly comparable).
+_SINGLE_IMPL = os.environ.get("CONV_SINGLE_IMPL", "aclnn")
+if _SINGLE_IMPL not in ("aclnn", "fla"):
+    raise AssertionError(f"CONV_SINGLE_IMPL must be aclnn or fla, got '{_SINGLE_IMPL}'")
+if _CASCADE_IMPL == "fla" or _SINGLE_IMPL == "fla":
     # fla-npu CausalConv1d custom op: the binding import AND one benign call
     # must happen in-process, and the call must land AFTER the whole
     # pretrain_gpt import chain settles. A call here (mid-chain) does NOT
@@ -86,17 +95,25 @@ if _CASCADE_IMPL == "fla":
 
         g = torch.Generator(device="cpu").manual_seed(20261116)
         x = torch.randn(1, 8, 64, generator=g, dtype=torch.bfloat16).npu()
-        w = (0.25 * torch.randn(4, 64, generator=g, dtype=torch.float32)).to(torch.bfloat16).npu()
-        ascendc.causal_conv1d_fn(x, w, None, activation=None)
+        # one k4 call (cascade arms) + one k7 call (single-k direct arm):
+        # inoculation is op-host-state-wide, both widths are cheap to cover,
+        # and the k7 call doubles as a fail-fast that the FORK build is loaded
+        # (the release wheel still gates fn width at [2,4] — a stale embedded
+        # OPP dies here at startup instead of at the first training conv).
+        for width in (4, 7):
+            w = (0.25 * torch.randn(width, 64, generator=g, dtype=torch.float32)).to(torch.bfloat16).npu()
+            ascendc.causal_conv1d_fn(x, w, None, activation=None)
         torch.npu.synchronize()
 
     _fla_conv_prewarm()
 
 
-class _FlaConv1dK4(torch.autograd.Function):
-    """fla-npu causal_conv1d k=4 as an autograd piece (fn itself has no
-    autograd). Numerics vs fp32 autograd (bench_flanpu_k7_train.py [2]):
-    dx 8e-3 / dw 0.3% — bf16 band. x dim-last [B,S,H], weight (4,H)."""
+class _FlaConv1dK(torch.autograd.Function):
+    """fla-npu causal_conv1d as an autograd piece (fn itself has no
+    autograd). Width-agnostic: any k the fork build admits (fn [2,8] after
+    c50cec1d; wheel release was k4-only). Numerics vs fp32 autograd
+    (bench_flanpu_w7_unlock.py, W2..8): fwd rel_err 2.6e-3~3.2e-3,
+    W7 bwd dy/dw ~3e-3 — bf16 band. x dim-last [B,S,H], weight (k,H)."""
 
     @staticmethod
     def forward(ctx, x, w):
@@ -130,9 +147,19 @@ def _conv_interior_cascade_fla(bcx, w1, w2):
     """Same math on fla-npu k4 kernels, dim-last (no transposes)."""
     b, c, xg = bcx.chunk(3, dim=-1)
     H = bcx.shape[-1] // 3
-    u = _FlaConv1dK4.apply(b * xg, w1.reshape(H, 4).t().contiguous())
-    c2 = _FlaConv1dK4.apply(u, w2.reshape(H, 4).t().contiguous())
+    u = _FlaConv1dK.apply(b * xg, w1.reshape(H, 4).t().contiguous())
+    c2 = _FlaConv1dK.apply(u, w2.reshape(H, 4).t().contiguous())
     return c * c2
+
+
+def _conv_interior_fla(bcx, weight, k):
+    """Single-k interior on the fla-npu direct kernel, dim-last (no
+    transposes). Same math as _conv_interior; weight is the nn.Conv1d
+    weight (H, 1, k)."""
+    b, c, xg = bcx.chunk(3, dim=-1)
+    H = weight.shape[0]
+    w = weight.reshape(H, k).t().contiguous()        # (k, H)
+    return c * _FlaConv1dK.apply(b * xg, w)
 
 
 def _conv_interior(bcx, weight, k):
@@ -371,20 +398,19 @@ class CustomGatedShortConvAttention(MegatronModule):
         if self.cascade:
             interior = (_conv_interior_cascade_fla if _CASCADE_IMPL == "fla"
                         else _conv_interior_cascade)
-            if _INTERIOR_RECOMPUTE and torch.is_grad_enabled() and bcx.requires_grad:
-                y = checkpoint(interior, bcx, self.conv1.weight,
-                               self.conv2.weight, use_reentrant=False)
-            else:
-                y = interior(bcx, self.conv1.weight, self.conv2.weight)
-        elif _INTERIOR_RECOMPUTE and torch.is_grad_enabled() and bcx.requires_grad:
-            # same math, recompute-on-backward: frees bx/conv_out (see header)
-            y = checkpoint(_conv_interior, bcx, self.conv1d.weight,
-                           self.kernel_size, use_reentrant=False)
+            interior_args = (self.conv1.weight, self.conv2.weight)
         else:
-            b, c, xg = bcx.chunk(3, dim=-1)              # each [B, S, H]
-            bx = (b * xg).transpose(1, 2)                # [B, H, S]
-            conv_out = self.conv1d(bx)[..., :seq_len]    # causal: left pad k-1, keep [:S]
-            y = c * conv_out.transpose(1, 2)             # [B, S, H]
+            # single-k interior; implementation switch is pure engineering
+            # (same math/weights/k): aclnn F.conv1d on the transposed view vs
+            # the fla-npu direct dim-last kernel (CONV_SINGLE_IMPL=fla).
+            interior = (_conv_interior_fla if _SINGLE_IMPL == "fla"
+                        else _conv_interior)
+            interior_args = (self.conv1d.weight, self.kernel_size)
+        if _INTERIOR_RECOMPUTE and torch.is_grad_enabled() and bcx.requires_grad:
+            # same math, recompute-on-backward: frees bx/conv_out (see header)
+            y = checkpoint(interior, bcx, *interior_args, use_reentrant=False)
+        else:
+            y = interior(bcx, *interior_args)
 
         if self.tp_size > 1:
             out = (linear_with_accum(
