@@ -9,7 +9,7 @@
 ##   PROTOCOL (user directive 11-12): ladder is ALWAYS r1 (no recompute);
 ##   recompute is only a fallback when r1 mbs1 itself OOMs (pass
 ##   ROUND_OVERRIDE=r2 <single mbs>) — r2 above the r1 ceiling cannot gain.
-## Usage: bash webstudio_maxmbs_ab.sh <tier:s1|s2> <grp:a0|d1|d2|c1|b1> <len> <arm> <mbs...>
+## Usage: bash webstudio_maxmbs_ab.sh <tier:s1|s2> <grp:a0|d1|d2|c1|b1|b1p> <len> <arm> <mbs...>
 ##   e.g. bash webstudio_maxmbs_ab.sh s2 a0 4k dp4 8 16
 ## Env knobs: ASCEND_RT_VISIBLE_DEVICES (default 4,5,6,7; other group uses
 ##   0,1,2,3), MASTER_PORT (default 60498; parallel groups must differ),
@@ -85,6 +85,11 @@ case "$TIER" in
         # b1 re-derived on base skeleton 11-12 (ffn 4144, F*=4146.3): GDN hybrid
         # via qwen3_next spec + full-attention-interval; param gate still applies.
         b1) CONFIG=wisemlops/configs/ailab_slm_0_5b_b1_pretrain.yaml ;;
+        # b1p (11-17): b1 head-dim reshard 256 -> 128 (8 heads, total linear
+        # width kd=vd=h unchanged -> F*=3920 stands, -0.067% vs a0 ckpt).
+        # Unlocks the fla-npu fused GDN kernel (910B hard wall K=V=128).
+        # Same triton GDN base arm as b1; fla arm joins later.
+        b1p) CONFIG=wisemlops/configs/ailab_slm_0_5b_b1p_pretrain.yaml ;;
         *) echo "bad grp"; exit 2 ;;
       esac ;;
   *) echo "bad tier"; exit 2 ;;
