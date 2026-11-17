@@ -329,5 +329,20 @@ if os.environ.get("CONV_CASCADE_IMPL", "") == "fla" or \
     _fla_conv_prewarm()
 
 
+# GDN_IMPL=fla (11-17): the fla-npu fused GDN op obeys the SAME chain-tail
+# rule as the conv kernel above (import order + benign call after the chain
+# settles; mechanism in gated_short_conv_attention.py and
+# structure/docs/fla_npu_gdn_survey.md §3). Unlike conv, a poisoned vendor
+# resolution is SILENT for GDN — the chain-tail prewarm therefore carries a
+# numerical self-check vs the torch reference and refuses to start (all
+# ranks, before any training step) if the fused output is off.
+if os.environ.get("GDN_IMPL", "") == "fla":
+    from mindspeed_llm.tasks.models.transformer.qwen3_next_gated_deltanet_attention import (
+        _fla_gdn_prewarm,
+    )
+
+    _fla_gdn_prewarm()
+
+
 if __name__ == "__main__":
     main()
