@@ -267,6 +267,18 @@ def _transformer_block_build_layers(self):
             if conv_ffn_override is not None:
                 self.config.ffn_hidden_size = ffn_backup
         _apply_hybrid_layer_pattern(layer, global_layer_number)
+        # Per-layer KIND tag for RECOMPUTE_LAYER_KINDS selective recompute
+        # (structure/ 11-18; consumed in mcore TransformerBlock.
+        # _checkpointed_forward). Tags mirror the build-time spec choice:
+        # qwen3_next interval arms -> 'linear_attention' (GDN) / 'full_attention';
+        # hybrid-pattern arms -> 'conv' for 'c' layers; plain GQA -> 'attn'.
+        if args.full_attention_interval:
+            layer._ms_layer_kind = self.attention_layer_type
+        elif getattr(args, 'hybrid_layer_pattern', None) and \
+                args.hybrid_layer_pattern[global_layer_number - 1] == 'c':
+            layer._ms_layer_kind = 'conv'
+        else:
+            layer._ms_layer_kind = 'attn'
         return layer
 
     # offset is implicit in TransformerLayer

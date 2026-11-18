@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import List, Optional, Union
+import os
 
 import torch
 from torch import Tensor
@@ -24,6 +25,12 @@ from megatron.core.transformer.transformer_layer import (
 )
 from megatron.core.transformer.utils import sharded_state_dict_default
 from megatron.core.utils import WrappedTensor, deprecate_inference_params, make_viewless_tensor
+
+# structure/ (11-18) RECOMPUTE_LAYER_KINDS=k1,k2: per-layer-KIND selective
+# recompute, consumed in _checkpointed_forward (see the branch there).
+_RECOMPUTE_LAYER_KINDS = frozenset(
+    filter(None, os.environ.get("RECOMPUTE_LAYER_KINDS", "").split(","))
+)
 
 try:
     from megatron.core.extensions.transformer_engine import (
@@ -369,7 +376,29 @@ class TransformerBlock(MegatronModule):
                     rotary_pos_emb,
                 )
 
-        if self.config.recompute_method == 'uniform':
+        if _RECOMPUTE_LAYER_KINDS:
+            # structure/ (11-18) per-LAYER-KIND selective recompute: escape the
+            # full-uniform r2 tax on hybrid arms by checkpointing ONLY the
+            # kinds named in RECOMPUTE_LAYER_KINDS (comma-separated; tags come
+            # from _build_layers: 'linear_attention'/'full_attention' for
+            # --full-attention-interval arms, 'conv' for pattern 'c' layers,
+            # 'attn' otherwise). e.g. b-family GDN-only recompute:
+            #   RECOMPUTE_LAYER_KINDS=linear_attention  (+ r2 recompute flags
+            #   to reach this 'full'-granularity path; the env overrides the
+            #   per-layer decisions, run TAG distinguishes the regime).
+            for layer_idx in range(self.num_layers_per_pipeline_rank):
+                layer = self._get_layer(layer_idx)
+                if getattr(layer, "_ms_layer_kind", "attn") in _RECOMPUTE_LAYER_KINDS:
+                    hidden_states, context = checkpoint_handler(
+                        custom(layer_idx, layer_idx + 1)
+                    )
+                else:
+                    hidden_states, context = custom(layer_idx, layer_idx + 1)(
+                        hidden_states, attention_mask, context, context_mask,
+                        rotary_pos_emb,
+                    )
+
+        elif self.config.recompute_method == 'uniform':
             # Uniformly divide the total number of Transformer layers and checkpoint
             # the input activation of each divided chunk.
             # A method to further reduce memory usage reducing checkpoints.
