@@ -9,21 +9,28 @@
 ##   PROTOCOL (user directive 11-12): ladder is ALWAYS r1 (no recompute);
 ##   recompute is only a fallback when r1 mbs1 itself OOMs (pass
 ##   ROUND_OVERRIDE=r2 <single mbs>) — r2 above the r1 ceiling cannot gain.
-## Usage: bash webstudio_maxmbs_ab.sh <tier:s1|s2> <grp:a0|d1|d2|c1|b1|b1p> <len> <arm> <mbs...>
+## Usage: bash webstudio_maxmbs_ab.sh <tier:s1|s2> <grp:a0|d1|d2|c1|b1|b1p> <len> <arm:mbs...>
+##   arm: dp4 | cp4 | tp4sp | cp8 (8-card full-machine, 11-18(4) GQA selection)
 ##   e.g. bash webstudio_maxmbs_ab.sh s2 a0 4k dp4 8 16
 ## Env knobs: ASCEND_RT_VISIBLE_DEVICES (default 4,5,6,7; other group uses
-##   0,1,2,3), MASTER_PORT (default 60498; parallel groups must differ),
-##   ROUND_OVERRIDE (r1|r2, beats the built-in round table), KEEP_CKPT=1
-##   (save+keep a final ckpt for param_check), LOSS_COMPUTE_MODE=chunk
-##   (chunked CE — dp arms only, unlocks b-series 128K+).
+##   0,1,2,3; MA_NUM_GPUS=8 defaults to all 8), MASTER_PORT (default 60498;
+##   parallel groups must differ), ROUND_OVERRIDE (r1|r2, beats the built-in
+##   round table), KEEP_CKPT=1 (save+keep a final ckpt for param_check),
+##   LOSS_COMPUTE_MODE=chunk (chunked CE — dp arms only, unlocks b-series
+##   128K+), NUM_QUERY_GROUPS (override kv groups — cp8 GQA8 vs GQA4-repeat
+##   A/B; GQA8 arms are declared out-of-iso-param throughput comparisons).
 set -u
 source /usr/local/Ascend/cann/set_env.sh 2>/dev/null || true
 
 CODE_DIR=/home/ma-user/work/dataset/huashan_zhh_wulan_turbo/github/MindSpeed-LLM
 cd $CODE_DIR
 export PYTHONPATH=$CODE_DIR:$PYTHONPATH
-export MA_NUM_GPUS=4   # resolve_cluster probes physical 8 without this (11-12(2) trap)
-export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-4,5,6,7}  # two-group 8-card runs pin their half
+export MA_NUM_GPUS=${MA_NUM_GPUS:-4}   # resolve_cluster probes physical 8 without this (11-12(2) trap)
+if [ "$MA_NUM_GPUS" = 8 ]; then
+  export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}  # full-machine cp8 jobs
+else
+  export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-4,5,6,7}  # two-group 8-card runs pin their half
+fi
 MASTER_PORT=${MASTER_PORT:-60498}
 
 export HCCL_CONNECT_TIMEOUT=1800
@@ -53,6 +60,7 @@ case "$LEN" in
   64k)  SEQ=65536;  ITERS=30; RTO=5400 ;;
   128k) SEQ=131072; ITERS=30; RTO=7200 ;;
   256k) SEQ=262144; ITERS=30; RTO=9600 ;;
+  512k) SEQ=524288; ITERS=30; RTO=14400 ;;
   *) echo "bad len"; exit 2 ;;
 esac
 
@@ -103,15 +111,16 @@ esac
 ROUND=${ROUND_OVERRIDE:-r1}
 
 case "$ARM" in
-  cp4) # halo conv/swa modes require a hybrid_layer_pattern (Mindspeed assert).
+  cp4|cp8) # halo conv/swa modes require a hybrid_layer_pattern (Mindspeed assert).
        # Halo group set = configs that CARRY a pattern: all s1 (yaml/GRP_EXTRA)
        # and s2 c1/d1/d2. Pattern-less groups — s2 a0 (pure attention) and s2
-       # b1 (GDN hybrid via full-attention-interval, no pattern key) — run
+       # b1/b1p (GDN hybrid via full-attention-interval, no pattern key) — run
        # plain ulysses.
+       CP=${ARM#cp}
        if [ "$TIER" = s1 ] || { [ "$TIER" = s2 ] && [ "$GRP" = c1 -o "$GRP" = d1 -o "$GRP" = d2 ]; }; then
-         PARALLEL=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo cp-conv-mode=halo cp-swa-mode=halo)
+         PARALLEL=(context-parallel-size=$CP context-parallel-algo=ulysses_cp_algo cp-conv-mode=halo cp-swa-mode=halo)
        else
-         PARALLEL=(context-parallel-size=4 context-parallel-algo=ulysses_cp_algo)
+         PARALLEL=(context-parallel-size=$CP context-parallel-algo=ulysses_cp_algo)
        fi ;;
   dp4) PARALLEL=(context-parallel-size=1) ;;
   tp4sp) # TP=4 + sequence-parallel (user directive 11-12: theoretically more
@@ -128,6 +137,13 @@ RC_EXTRA=()
 # 31.5GiB b-series 128K wall). Appended after the yaml's loss-compute-mode
 # default, argparse last-wins — same mechanism as the r2 flags above.
 [ -n "${LOSS_COMPUTE_MODE:-}" ] && GRP_EXTRA+=(loss-compute-mode=$LOSS_COMPUTE_MODE)
+
+# NUM_QUERY_GROUPS (11-18(4)): kv-group override for the cp8 GQA selection A/B
+# (GQA8 = kv heads 8 = cp degree, integer shard; GQA4 = repeat path in
+# mindspeed ulysses_context_parallel.py:353). GQA8 adds +1.05M/attn-layer
+# (kv 4->8, hidden 1024): d1/b1p +1.7%, c1/a0 +5.2% — declared out-of-iso-param,
+# throughput-only claim.
+[ -n "${NUM_QUERY_GROUPS:-}" ] && GRP_EXTRA+=(num-query-groups=$NUM_QUERY_GROUPS)
 
 # KEEP_CKPT=1: save a final ckpt (iter==ITERS) and keep it — for smoke runs
 # feeding param_check. Default: delete only THIS run's ckpt dir (scoped by the
@@ -172,8 +188,8 @@ for MBS in $MBS_LIST; do
   if [ "$n" -ge "$ITERS" ]; then
     grep -oE "iteration +[0-9]+/ +${ITERS} \|.*elapsed time per iteration \(ms\): [0-9.]+" $log \
       | awk '{for(i=1;i<=NF;i++) if($i=="(ms):"){ms=$(i+1); it=substr($2,1,index($2,"/")-1)+0; if(it>=10) print ms}}' \
-      | sort -n | awk -v gbs=$GBS -v seq=$SEQ -v t=$TIER -v g=$GRP -v arm_dir=$ARM_DIR -v r=$ROUND -v mbs=$MBS \
-        '{a[NR]=$1} END{if(NR%2) x=a[(NR+1)/2]; else x=(a[NR/2]+a[NR/2+1])/2; printf "MAXMBS %s %s %s_%s mbs=%s gbs=%s med_ms=%.1f tok_per_s_per_npu=%.0f\n", t, g, arm_dir, r, mbs, gbs, x, gbs*seq*1000/x/4}'
+      | sort -n | awk -v gbs=$GBS -v seq=$SEQ -v t=$TIER -v g=$GRP -v arm_dir=$ARM_DIR -v r=$ROUND -v mbs=$MBS -v npu=$MA_NUM_GPUS \
+        '{a[NR]=$1} END{if(NR%2) x=a[(NR+1)/2]; else x=(a[NR/2]+a[NR/2+1])/2; printf "MAXMBS %s %s %s_%s mbs=%s gbs=%s med_ms=%.1f tok_per_s_per_npu=%.0f\n", t, g, arm_dir, r, mbs, gbs, x, gbs*seq*1000/x/npu}'
     if [ "${KEEP_CKPT:-0}" != 1 ]; then
       ts=$(grep -oE "job_timestamp: [0-9_]+" $log | tail -1 | awk "{print \$2}")
       if [ -n "$ts" ]; then rm -rf /cache/outputs/ckpt/mcore/webstudio_${ts}* 2>/dev/null
