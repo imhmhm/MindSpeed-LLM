@@ -301,7 +301,10 @@ class GPTModel(MegatronCoreGPTModel):
             ]
             loss = chunk_loss(
                 hidden_states=hidden_states.transpose(0, 1).contiguous(),
-                head_weight=self.output_layer.weight,
+                # structure/ (11-18): tied embeddings keep the head weight on the
+                # embedding side (output_layer.weight is None) — take the same
+                # output_weight the non-chunk path passes to output_layer().
+                head_weight=output_weight if output_weight is not None else self.output_layer.weight,
                 head_bias=None,
                 loss_forward=calculate_lm_loss,
                 loss_kwargs_chunks=loss_kwargs_chunks,
