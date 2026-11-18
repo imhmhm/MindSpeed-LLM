@@ -14,7 +14,8 @@
 ## Env knobs: ASCEND_RT_VISIBLE_DEVICES (default 4,5,6,7; other group uses
 ##   0,1,2,3), MASTER_PORT (default 60498; parallel groups must differ),
 ##   ROUND_OVERRIDE (r1|r2, beats the built-in round table), KEEP_CKPT=1
-##   (save+keep a final ckpt for param_check).
+##   (save+keep a final ckpt for param_check), LOSS_COMPUTE_MODE=chunk
+##   (chunked CE — dp arms only, unlocks b-series 128K+).
 set -u
 source /usr/local/Ascend/cann/set_env.sh 2>/dev/null || true
 
@@ -120,6 +121,13 @@ case "$ARM" in
 esac
 RC_EXTRA=()
 [ "$ROUND" = r2 ] && RC_EXTRA=(recompute-granularity=full recompute-method=uniform recompute-num-layers=1)
+
+# LOSS_COMPUTE_MODE (11-18): flip the CE path for dp-only arms (hard gate
+# TP==1 and CP==1 in gpt_model.py) — 'chunk' streams the [S,V] logits peak
+# through loss-chunk-size blocks instead of materializing it whole (the
+# 31.5GiB b-series 128K wall). Appended after the yaml's loss-compute-mode
+# default, argparse last-wins — same mechanism as the r2 flags above.
+[ -n "${LOSS_COMPUTE_MODE:-}" ] && GRP_EXTRA+=(loss-compute-mode=$LOSS_COMPUTE_MODE)
 
 # KEEP_CKPT=1: save a final ckpt (iter==ITERS) and keep it — for smoke runs
 # feeding param_check. Default: delete only THIS run's ckpt dir (scoped by the
