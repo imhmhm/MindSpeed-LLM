@@ -254,6 +254,9 @@ if _GDN_IMPL == "fla":
         @staticmethod
         def backward(ctx, d_o):
             qh, kh, v, gc, beta, A, q_rstd, k_rstd = ctx.saved_tensors
+            # aclnn layer takes d_o as given (no contiguity guard); the grad
+            # reaching here crosses norm/reshape views upstream, so pin it.
+            d_o = d_o.contiguous()
             gr = _ascendc.npu_chunk_gated_delta_rule_bwd(
                 qh, kh, v, gc, beta, A, d_o, ctx.scale, chunk_size=ctx.chunk_size,
                 q_rstd=q_rstd, k_rstd=k_rstd, use_qk_l2norm_in_kernel=True,
@@ -270,6 +273,12 @@ if _GDN_IMPL == "fla":
             "fla-npu fused GDN 910B wall: K=V=128 (b1p resharded for this)"
         assert chunk_size == 64 and query.dtype == torch.bfloat16, \
             "fla-npu fused GDN 910B wall: chunk 64 / BF16"
+        # All production lengths are chunk-aligned; the aclnn wrapper derives
+        # ceil(T/64) chunks without visible tail handling, so refuse the
+        # untested remainder case instead of guessing (triton path also
+        # reshapes T to chunk multiples).
+        assert query.shape[1] % chunk_size == 0, \
+            "fla arm: seq len must be a multiple of chunk_size (64)"
         assert initial_state is None and not output_final_state, \
             "fla arm: pretraining path only (no initial/final state)"
         assert use_qk_l2norm_in_kernel, \
