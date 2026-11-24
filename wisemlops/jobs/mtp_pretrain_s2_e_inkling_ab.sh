@@ -12,12 +12,17 @@
 ## a0 anchor runs the identical recipe — same-day-same-image comparability.
 ##
 ## PREREQUISITE (hard): the cloud image's /opt/huawei/schedule-train/algorithm
-## MindSpeed-LLM must contain commit 88075987 (branch zhanghengheng/dev_
+## MindSpeed-LLM must contain commit 01a2b5dd (branch zhanghengheng/dev_
 ## structure, PUSHED) — it carries inkling_sconv feature/spec/module + the
-## a0/e1/e1kv configs. Without it the configs 404 at launch.
+## a0/e1/e1kv AND d1/d1e1kv/d1e1 configs (01a2b5dd adds the hybrid guard +
+## d×e arms; 88075987 was the e-only base). Without it the configs 404 at launch.
 ##
 ## Usage (cloud job shell):   bash mtp_pretrain_s2_e_inkling_ab.sh
 ##   ARMS  (default "a0 e1kv e1")  submit one arm per job with ARMS=e1kv etc.
+##         d×e arms (11-24/25 local screen: d1e1 Pareto-improves a0 on BOTH
+##         axes, +0.0451 tail100 @ +3.5% tok/s) are ready here: ARMS="d1 d1e1kv
+##         d1e1" — recommended terminal set: a0 d1 d1e1kv d1e1 (e-on-a0 arms
+##         only if you want the cross-stack interaction re-anchored same-day).
 ##   ITERS (default 25000 = production; ckpts every 2000 let you read the
 ##         persistence curve early and stop when convinced)
 set -e
@@ -47,10 +52,13 @@ DATA_MIX="[1, 'dclm_top10/dclm_top_0_text', 1, 'siye_zh_edu_4p_combin/all_r13_b9
 
 for arm in $ARMS; do
   case $arm in
-    a0)   CONFIG=wisemlops/configs/ailab_slm_0_5b_pretrain.yaml ;;
-    e1)   CONFIG=wisemlops/configs/ailab_slm_0_5b_e1_pretrain.yaml ;;
-    e1kv) CONFIG=wisemlops/configs/ailab_slm_0_5b_e1kv_pretrain.yaml ;;
-    *)    echo "unknown arm '$arm' (a0|e1|e1kv)"; exit 1 ;;
+    a0)    CONFIG=wisemlops/configs/ailab_slm_0_5b_pretrain.yaml ;;
+    e1)    CONFIG=wisemlops/configs/ailab_slm_0_5b_e1_pretrain.yaml ;;
+    e1kv)  CONFIG=wisemlops/configs/ailab_slm_0_5b_e1kv_pretrain.yaml ;;
+    d1)    CONFIG=wisemlops/configs/ailab_slm_0_5b_d1_pretrain.yaml ;;
+    d1e1kv) CONFIG=wisemlops/configs/ailab_slm_0_5b_d1e1kv_pretrain.yaml ;;
+    d1e1)  CONFIG=wisemlops/configs/ailab_slm_0_5b_d1e1_pretrain.yaml ;;
+    *)     echo "unknown arm '$arm' (a0|e1|e1kv|d1|d1e1kv|d1e1)"; exit 1 ;;
   esac
 
   log=/cache/inks2_cloud_${arm}_i${ITERS}.log
