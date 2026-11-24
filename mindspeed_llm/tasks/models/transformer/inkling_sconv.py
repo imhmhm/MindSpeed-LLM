@@ -110,6 +110,22 @@ class InklingSConvAttention(SelfAttention):
         return query, key, value
 
 
+def _hybrid_layer_kind(layer_number):
+    """hybrid-layer-pattern char for this layer ('' when the feature is off).
+
+    Mirrors transformer_block.build_layer's global numbering
+    (_get_layer_offset + local layer_number). Lazy import: mindspeed.core
+    pulls heavy deps; this path only matters for the d×e arms.
+    """
+    args = get_args()
+    pattern = getattr(args, 'hybrid_layer_pattern', None)
+    if not pattern:
+        return ''
+    from mindspeed.core.transformer.transformer_block import _get_layer_offset
+    idx = _get_layer_offset(args) + layer_number - 1
+    return pattern[idx] if 0 <= idx < len(pattern) else ''
+
+
 class InklingTransformerLayer(TransformerLayer):
     """TransformerLayer + attn_sconv/mlp_sconv on the residual-branch outputs.
 
@@ -118,6 +134,14 @@ class InklingTransformerLayer(TransformerLayer):
     submodule forwards — zero copies of mcore internals, transparent to
     layer-level recompute (checkpoint re-runs module __call__ which
     dispatches to the instance forward).
+
+    d×e arms (hybrid-layer-pattern + sconv): 'c' layers (gated short conv
+    mixer) are left untouched — their mixer is already a conv, so decorating
+    them would confound the d-vs-e attribution (and double-pay overhead).
+    Inkling2 itself keeps output convs on every sublayer; that variant is a
+    follow-up, not this ablation. K/V convs need no such guard: build_layer
+    swaps 'c' layers' self_attention away from InklingSConvAttention, so the
+    K/V hook only ever lands on f/s (attention) layers.
     """
 
     def __init__(self, config, submodules, layer_number, **kwargs):
@@ -127,6 +151,8 @@ class InklingTransformerLayer(TransformerLayer):
         # K/V path, so the residual-branch convs must stay off there.
         mode = getattr(args, 'sconv_mode', 'none')
         if mode != 'full' or getattr(args, 'tensor_model_parallel_size', 1) != 1:
+            return
+        if _hybrid_layer_kind(layer_number) == 'c':
             return
         self._sconv_k = args.sconv_kernel_size
         self.attn_sconv_weight = _zero_sconv_weight(
