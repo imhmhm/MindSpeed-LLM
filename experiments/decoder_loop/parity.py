@@ -9,14 +9,17 @@ from megatron.training import get_args
 from megatron.training.initialize import initialize_megatron
 
 
-def main():
+def main(check_tied=None, configure_reference=None):
     initialize_megatron()
     args = get_args()
     tied = model_provider().bfloat16().npu()
+    diagnostics = check_tied(tied) if check_tied else {}
     reference = model_provider().bfloat16().npu()
     extra = model_provider().bfloat16().npu()
     for replica in (reference, extra):
         replica.load_state_dict(tied.state_dict())
+        if configure_reference:
+            configure_reference(replica)
     if args.num_layers != 4 or args.decoder_loop not in ("layer", "middle"):
         raise ValueError("Parity probe expects four physical layers and a loop")
     order = [0,0,1,1,2,2,3,3] if args.decoder_loop == "layer" else [0,1,2,1,2,3]
@@ -55,7 +58,8 @@ def main():
         if not torch.isfinite(error) or error > 0.01:
             raise ValueError(f"{name}: relative L2 {error.item()}")
     Path(os.environ["PARITY_RESULT"]).write_text(json.dumps(dict(
-        loop=mode, visits=order, logits_max_abs=float((a-b).abs().max()), gradient_relative_l2=errors), indent=2)+"\n")
+        loop=mode, visits=order, logits_max_abs=float((a-b).abs().max()), gradient_relative_l2=errors,
+        **diagnostics), indent=2)+"\n")
     torch.distributed.destroy_process_group()
 
 
