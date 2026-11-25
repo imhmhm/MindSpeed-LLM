@@ -1,10 +1,12 @@
 """Evaluate an EP8 checkpoint on the fixed per-source next-token windows."""
+import hashlib
 import json
 import os
 from pathlib import Path
 
 import numpy as np
 import torch
+import pretrain_gpt
 from pretrain_gpt import model_provider
 from megatron.core import parallel_state
 from megatron.training import get_args
@@ -23,7 +25,8 @@ def main():
     step = int((folder/"latest_checkpointed_iteration.txt").read_text())
     assert step == 6104
     state = torch.load(get_checkpoint_name(str(folder), step), mmap=True, map_location="cpu", weights_only=False)
-    assert state["args"].decoder_loop == args.decoder_loop and state["iteration"] == step
+    assert getattr(state["args"], "decoder_loop", None) == getattr(args, "decoder_loop", None)
+    assert state["iteration"] == step
     model = model_provider().bfloat16().npu().eval()
     model.load_state_dict(state["model"], strict=True)
     del state
@@ -89,6 +92,9 @@ def main():
                               independent_expectation=float(np.dot(per_visit[0]/total,per_visit[1]/total)))
             experts.append(record)
         payload = dict(step=step, checkpoint=str(folder), domains=results, router=experts, router_tokens=total)
+        payload.update(framework_entry=str(Path(pretrain_gpt.__file__).resolve()),
+                       scorer_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                       hybrid_pattern=getattr(args,"hybrid_layer_pattern",None))
         Path(os.environ["PROBE_OUTPUT"]).write_text(json.dumps(payload, indent=2)+"\n")
     torch.distributed.destroy_process_group()
 
