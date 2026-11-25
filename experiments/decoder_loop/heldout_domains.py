@@ -1,0 +1,97 @@
+"""Evaluate an EP8 checkpoint on the fixed per-source next-token windows."""
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import torch
+from pretrain_gpt import model_provider
+from megatron.core import parallel_state
+from megatron.training import get_args
+from megatron.training.checkpointing import get_checkpoint_name
+from megatron.training.initialize import initialize_megatron
+
+
+@torch.no_grad()
+def main():
+    initialize_megatron()
+    args = get_args()
+    rank = torch.distributed.get_rank()
+    size = torch.distributed.get_world_size()
+    assert size == 8 and parallel_state.get_expert_model_parallel_world_size() == size
+    folder = Path(os.environ["PROBE_CHECKPOINT"])
+    step = int((folder/"latest_checkpointed_iteration.txt").read_text())
+    assert step == 6104
+    state = torch.load(get_checkpoint_name(str(folder), step), mmap=True, map_location="cpu", weights_only=False)
+    assert state["args"].decoder_loop == args.decoder_loop and state["iteration"] == step
+    model = model_provider().bfloat16().npu().eval()
+    model.load_state_dict(state["model"], strict=True)
+    del state
+    records = json.loads(Path(os.environ["PROBE_WINDOWS"]).read_text())
+    results = {}
+    position = torch.arange(4096, device="npu")[None]
+    # Accumulate independently per logical visit. The first mask is only retained
+    # until the second call or end of this forward.
+    layers = len(model.decoder.layers)
+    load = torch.zeros((layers, 2, args.num_experts), device="npu", dtype=torch.long)
+    overlap = torch.zeros(layers, device="npu", dtype=torch.long)
+    visits = [0] * layers
+    first = [None] * layers
+    def capture(index):
+        def callback(_router, _inputs, output):
+            mapping = output[1]
+            visit = visits[index]
+            if mapping.dtype != torch.bool or visit >= 2:
+                raise ValueError("Unexpected router output or visit count")
+            load[index, visit] += mapping.sum(dim=0)
+            if visit:
+                overlap[index] += (mapping & first[index]).sum()
+                first[index] = None
+            else:
+                first[index] = mapping
+            visits[index] += 1
+        return callback
+    hooks = [layer.mlp.router.register_forward_hook(capture(i)) for i,layer in enumerate(model.decoder.layers)]
+    for record in records:
+        data = np.memmap(Path("/cache/inputs/data")/(record["prefix"]+".bin"), dtype="<u2", mode="r")
+        offsets = record["offsets"]
+        assert len(offsets) % size == 0
+        ce = []
+        for base in range(0, len(offsets), size):
+            offset = offsets[base + rank]
+            xy = torch.tensor(data[offset:offset+4097].astype("int64"), device="npu")[None]
+            visits[:] = [0] * layers
+            first[:] = [None] * layers
+            logits = model(xy[:, :-1].contiguous(), position, None)
+            loss = torch.nn.functional.cross_entropy(logits[0].float(), xy[0,1:])
+            losses = [torch.empty_like(loss) for _ in range(size)]
+            torch.distributed.all_gather(losses, loss)
+            ce.extend(torch.stack(losses).cpu().tolist())
+        if not np.isfinite(ce).all():
+            raise ValueError("Non-finite held-out CE")
+        results[record["prefix"]] = dict(ce=ce, mean_ce=float(np.mean(ce)), sha256=record["sha256"])
+    for hook in hooks:
+        hook.remove()
+    torch.distributed.all_reduce(load)
+    torch.distributed.all_reduce(overlap)
+    if rank == 0:
+        total = sum(len(record["offsets"])*4096 for record in records)
+        counts = load.cpu().numpy()
+        overlap = overlap.cpu().numpy()
+        experts = []
+        for i,n in enumerate(visits):
+            per_visit = counts[i,:n]
+            if not (per_visit.sum(axis=1) == total*args.moe_router_topk).all():
+                raise ValueError("Router counts do not account for all evaluation tokens")
+            record = dict(layer=i, counts=per_visit.tolist())
+            if n == 2:
+                record.update(overlap=float(overlap[i]/total),
+                              independent_expectation=float(np.dot(per_visit[0]/total,per_visit[1]/total)))
+            experts.append(record)
+        payload = dict(step=step, checkpoint=str(folder), domains=results, router=experts, router_tokens=total)
+        Path(os.environ["PROBE_OUTPUT"]).write_text(json.dumps(payload, indent=2)+"\n")
+    torch.distributed.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
