@@ -13,6 +13,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
 import types
 from contextlib import nullcontext
 from functools import wraps
@@ -360,7 +361,25 @@ def transformer_block_forward(
                         **kwargs,
                     )
         else:
-            for _, layer in enumerate(self.layers):
+            layers = self.layers
+            if args.decoder_loop:
+                if inference_context is not None:
+                    if not inference_context.is_static_batching() or self.config.flash_decode:
+                        raise ValueError("Decoder loops currently support ordinary static KV caching")
+                    if args.use_flash_attn and not args.use_kv_cache:
+                        raise ValueError("Enable --use-kv-cache for incremental decoder-loop inference")
+                    inference_context = copy.copy(inference_context)
+                depth = len(self.layers)
+                if args.decoder_loop == "layer":
+                    order = (index for index in range(depth) for _ in range(2))
+                else:
+                    quarter = depth // 4
+                    middle = list(range(quarter, 3 * quarter))
+                    order = [*range(quarter), *middle, *middle, *range(3 * quarter, depth)]
+                layers = (self.layers[index] for index in order)
+            for visit, layer in enumerate(layers, start=1):
+                if args.decoder_loop and inference_context is not None:
+                    inference_context.decoder_loop_visit = visit
                 inner_fp8_context = (
                     get_fp8_context(self.config, layer.layer_number - 1) if use_inner_fp8_context else nullcontext()
                 )

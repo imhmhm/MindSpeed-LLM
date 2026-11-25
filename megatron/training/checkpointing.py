@@ -86,6 +86,8 @@ def check_checkpoint_args(checkpoint_args):
                             arg_name, checkpoint_value, args_value)
         assert checkpoint_value == args_value, error_message
 
+    if getattr(checkpoint_args, 'decoder_loop', None) != getattr(args, 'decoder_loop', None):
+        raise ValueError('Decoder loop schedule differs from the checkpoint')
     _compare('num_layers')
     _compare('hidden_size')
     _compare('num_attention_heads')
@@ -1073,6 +1075,7 @@ def load_args_from_checkpoint(
 
     # Model args.
     _set_arg('num_layers')
+    _set_arg('decoder_loop')
     _set_arg('hidden_size')
     _set_arg('ffn_hidden_size')
     _set_arg('seq_length')

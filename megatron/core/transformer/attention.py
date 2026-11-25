@@ -248,7 +248,8 @@ class Attention(MegatronModule, ABC):
         # Pre-allocate memory for key-values for inference.
         # =================================================
         if inference_context.is_static_batching():
-            if self.layer_number not in inference_context.key_value_memory_dict:
+            cache_slot = getattr(inference_context, "decoder_loop_visit", self.layer_number)
+            if cache_slot not in inference_context.key_value_memory_dict:
                 inf_max_seq_length = inference_context.max_sequence_length
                 inf_max_batch_size = inference_context.max_batch_size
                 inference_key_memory = self._allocate_memory(
@@ -257,14 +258,14 @@ class Attention(MegatronModule, ABC):
                 inference_value_memory = self._allocate_memory(
                     inf_max_seq_length, inf_max_batch_size, self.val_hidden_size, value.dtype
                 )
-                inference_context.key_value_memory_dict[self.layer_number] = (
+                inference_context.key_value_memory_dict[cache_slot] = (
                     inference_key_memory,
                     inference_value_memory,
                 )
             else:
                 # Get the pre-allocated buffers for this layer
                 inference_key_memory, inference_value_memory = (
-                    inference_context.key_value_memory_dict[self.layer_number]
+                    inference_context.key_value_memory_dict[cache_slot]
                 )
 
         if not inference_context.is_static_batching() or inference_context.sequence_len_offset > 0:

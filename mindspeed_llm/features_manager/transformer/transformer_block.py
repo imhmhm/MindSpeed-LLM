@@ -10,7 +10,15 @@ class TransformerBlockFeature(MindSpeedFeature):
         group.add_argument('--first-k-dense-replace', type=int, default=None, 
                             help='Set first k layer as dense layer')
 
+        group.add_argument("--decoder-loop", choices=("layer", "middle"),
+                           help="Repeat each layer or the middle half twice (physical --num-layers).")
+
     def validate_args(self, args):
+        if args.decoder_loop:
+            if args.pipeline_model_parallel_size != 1 or args.recompute_granularity == "full":
+                raise ValueError("Decoder loop experiment requires PP=1 without full recomputation")
+            if args.decoder_loop == "middle" and args.num_layers % 4:
+                raise ValueError("Middle-half looping requires a physical depth divisible by four")
         if args.first_k_dense_replace and args.num_layers <= args.first_k_dense_replace:
             raise AssertionError('Num-layer ({}) must be greater than first-k-dense-replace ({}) when first-k-dense-replace is set.'.format(args.num_layers,
             args.first_k_dense_replace))
