@@ -14,6 +14,8 @@
 # limitations under the License.
 
 """Megatron tokenizers. just using huggingface implementation."""
+import json
+from pathlib import Path
 from types import MethodType
 
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
@@ -167,7 +169,17 @@ class _AutoTokenizer(MegatronTokenizer):
         hf_tokenizer_kwargs["model_max_length"] = model_max_length
         hf_tokenizer_kwargs["use_fast"] = use_fast
         hf_tokenizer_kwargs["trust_remote_code"] = True
+        tokenizer_dir = Path(tokenizer_name_or_path)
+        config_path = tokenizer_dir / "tokenizer_config.json"
+        ailab_sp = config_path.is_file() and json.loads(config_path.read_text()).get("tokenizer_class") == "AILabSLMTokenizer"
+        if ailab_sp:
+            hf_tokenizer_kwargs.setdefault("vocab_file", str(tokenizer_dir / "tokenizer.model"))
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_name_or_path, **hf_tokenizer_kwargs, local_files_only=True)
+        if ailab_sp:
+            sp = self.tokenizer.sp_model
+            if (sp.get_piece_size() == 0 or self.tokenizer.pad_token_id != sp.pad_id()
+                    or self.tokenizer.eos_token_id != sp.eos_id()):
+                raise ValueError("AILab tokenizer special IDs must match the indexed SentencePiece vocabulary")
         if (prompt_type is None) and (self.tokenizer.pad_token_id is None):
             self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
         self.encoder = self.tokenizer.get_vocab()
