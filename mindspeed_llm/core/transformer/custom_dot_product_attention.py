@@ -410,7 +410,26 @@ class CustomDotProductAttentionImpl:
         if hasattr(args, 'use_kv_cache') and args.use_kv_cache:
             query, key, value = [rearrange(x, 's b h -> b s h') for x in [query, key, value]]
 
-            if query.shape[1] == 1 and query.shape[1] != key.shape[1]:
+            cached_hybrid = (getattr(args, "decoder_loop", None)
+                             and hybrid_window is not _HYBRID_WINDOW_UNSET)
+            if cached_hybrid and key.shape[1] > query.shape[1]:
+                # Each suffix query is aligned to the right edge of its cached prefix.
+                # At position t the training band pre=W includes t-W through t.
+                if hybrid_window is not None:
+                    keep = query.shape[1] + hybrid_window
+                    key, value = key[:, -keep:].contiguous(), value[:, -keep:].contiguous()
+                if query.shape[1] == 1:
+                    output = torch_npu.npu_fused_infer_attention_score_v2(
+                        query, key, value, num_query_heads=n_head, num_key_value_heads=n_head,
+                        input_layout="BSH", softmax_scale=self.scale)[0]
+                else:
+                    output = torch_npu.npu_fusion_attention(
+                        query, key, value, n_head, "BSH", scale=self.scale,
+                        atten_mask=_swa_compressed_mask(query.device),
+                        sparse_mode=3 if hybrid_window is None else 4,
+                        pre_tockens=2147483647 if hybrid_window is None else hybrid_window,
+                        next_tockens=0, keep_prob=1.0)[0]
+            elif query.shape[1] == 1 and query.shape[1] != key.shape[1]:
                 # Incremental decode kernel: append a single step using cached K/V
                 res = torch_npu.npu_fused_infer_attention_score_v2(
                     query,
