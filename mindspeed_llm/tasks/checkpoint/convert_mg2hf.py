@@ -876,7 +876,9 @@ class Mg2HfConvert(Convert):
                     linear_proj_list.append(mg_weight[(tp_rank, self.ep_rank_list[0])].pop(linear_proj_key))
 
             qkv_weight = torch.cat(linear_qkv_list, dim=0)
-            if getattr(self.load_model, 'qkv_split', None) == 'per_group' and ng > 1:
+            # GQA unpack: hf2mg 的 qkv_concatenate_weight 按组交错打包（[q_g0,k_g0,v_g0,...]），
+            # 拆分必须用 per_group 逆变换；ng==1 时交错退化为连续 [q,k,v]，两个分支等价。
+            if getattr(self.load_model, 'qkv_split', None) == 'per_group' or ng > 1:
                 repeats = nh // ng
                 qkv_weight = qkv_weight.reshape(
                     ng,

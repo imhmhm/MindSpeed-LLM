@@ -31,6 +31,11 @@ from mindspeed.core.context_parallel.model_parallel_utils import (get_context_pa
                                            get_ring_group_for_intra_window_send_recv_overlap)
 
 from mindspeed_llm.training.utils import recompute_valid_actual_seq_len
+from mindspeed_llm.core.context_parallel.halo_exchange import HaloPrefixCat
+from mindspeed_llm.core.transformer.custom_dot_product_attention import (
+    _swa_compressed_mask,
+    _HYBRID_WINDOW_UNSET,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +153,67 @@ class CPDotProductAttentionImpl:
     Implementation of dot product attention with cp support.
     """
 
+    def _swa_halo_forward(self, query, key, value, args):
+        """Exact SWA on the local CP shard via a band halo exchange.
+
+        Frame (rank>0): k/v get the left neighbor's last W rows prepended
+        (HaloPrefixCat); q gets W dummy zero rows so rows align. In that
+        frame, query row p sits at global g = rank*s + (p - W) and the sm4
+        band [p-W, p] = global [g-W+1, g] — the exact causal window, fully
+        contained per row (nothing crosses the right edge: causal). Dummy q
+        rows produce garbage that out[pre:] drops. rank 0 has no left
+        neighbor: pre=0, the shard frame is the global frame's head (offline
+        contracts: experiments/structure/tests/test_cp_halo.py T-H2; kernel
+        band semantics: test_hybrid_swa.py T1).
+
+        All heads stay local (no head all2all): q [s,b,16,d] / k,v [s,b,4,d]
+        -> SBH flat, one npu_fusion_attention call per layer, same GQA form
+        as the non-CP production path.
+        """
+        cp_group = mpu.get_context_parallel_group()
+        cp_rank = mpu.get_context_parallel_rank()
+        window = self.hybrid_sliding_window
+        s_local, bsz, n_head, head_dim = query.shape
+        assert window < s_local, f"swa halo needs shard ({s_local}) > window ({window})"
+
+        q_flat, k_flat, v_flat = (rearrange(x, 's b h d -> s b (h d)') for x in (query, key, value))
+        pre = window if cp_rank > 0 else 0
+        k_eff = HaloPrefixCat.apply(k_flat, window, cp_group)
+        v_eff = HaloPrefixCat.apply(v_flat, window, cp_group)
+        if pre:
+            dummy = q_flat.new_zeros(pre, bsz, q_flat.shape[-1])
+            q_eff = torch.cat([dummy, q_flat])
+        else:
+            q_eff = q_flat
+
+        # Same parametric band as the non-CP s-layer route (sm4 + pre=W +
+        # next=0, compressed mask as a format ticket); re-pin the
+        # process-global args this layer consumed so later 'f' layers / the
+        # next 's' layer re-derive them (section-6 contract).
+        self.attention_mask = _swa_compressed_mask(query.device)
+        args.pre_tockens = window
+        args.next_tockens = 0
+        args.sparse_mode = 4
+        self.sparse_mode = 4
+
+        output = torch_npu.npu_fusion_attention(
+            q_eff, k_eff, v_eff, n_head, "SBH",
+            pse=self.pse,
+            padding_mask=None,
+            atten_mask=self.attention_mask,
+            actual_seq_qlen=None,
+            actual_seq_kvlen=None,
+            scale=self.scale,
+            pre_tockens=window,
+            next_tockens=0,
+            keep_prob=1 - self.attention_dropout.p,
+            inner_precise=0,
+            sparse_mode=4,
+        )[0]
+        if pre:
+            output = output[pre:]
+        return output
+
     def __init__(self,
                  config,
                  layer_number,
@@ -262,6 +328,13 @@ class CPDotProductAttentionImpl:
         if attn_mask_type == AttnMaskType.no_mask:
             self.sparse_mode = 0  # default mask
 
+        # SWA halo path (hybrid 's' layers, --cp-swa-mode=halo): the wrapper
+        # (HaloAwareUlyssesContextAttention) passed the local shard through
+        # without the head all2all — exchange the band halo and run the
+        # kernel on the banded shard directly.
+        if getattr(self, 'hybrid_swa_halo', False) and self.config.context_parallel_size > 1:
+            return self._swa_halo_forward(query, key, value, args)
+
         # ulyssesattn_context_parallel_with_kv_cache_policy
         if (self.config.context_parallel_size > 1 and self.config.context_parallel_algo == "ulysses_cp_algo"
                 and self.config.context_parallel_kv_cache_policy):
@@ -302,6 +375,40 @@ class CPDotProductAttentionImpl:
                     torch.ones(seq_length, seq_length), 1).bool().npu()
             else:
                 self.attention_mask = attention_mask
+
+        # ---------------------------------------------------------------------
+        # Hybrid per-layer window contract (ported from
+        # CustomDotProductAttentionImpl section 6; same T2 contract,
+        # experiments/structure/tests/test_hybrid_swa.py):
+        #   's' layer -> sm4 + pre=W + next=0 + compressed mask (exact band)
+        #   'f' layer / legacy-in-hybrid -> sm2 + pre=65536 + compressed
+        #     (exact causal; re-pins the process-global args an earlier 's'
+        #     layer mutated, which would otherwise silently window this layer)
+        # Valid under ulysses: the head all2all in UlyssesContextAttention has
+        # already restored the full sequence on this rank, so band/causal
+        # semantics match the non-CP SBH path token-for-token.
+        # ---------------------------------------------------------------------
+        hybrid_window = getattr(self, 'hybrid_sliding_window', _HYBRID_WINDOW_UNSET)
+        effective_window = args.sliding_window if hybrid_window is _HYBRID_WINDOW_UNSET else hybrid_window
+        use_sliding_windows = effective_window is not None and seq_length > effective_window
+        if use_sliding_windows:
+            self.attention_mask = _swa_compressed_mask(query.device)
+            args.pre_tockens = effective_window
+            args.next_tockens = 0
+            args.sparse_mode = 4
+            self.sparse_mode = 4
+        elif hybrid_window is not _HYBRID_WINDOW_UNSET:
+            self.attention_mask = _swa_compressed_mask(query.device)
+            args.pre_tockens = 65536
+            args.next_tockens = 0
+            args.sparse_mode = 2
+            self.sparse_mode = 2
+        elif getattr(args, 'hybrid_layer_pattern', None) and args.shape_order != 'TND':
+            self.attention_mask = _swa_compressed_mask(query.device)
+            args.pre_tockens = 65536
+            args.next_tockens = 0
+            args.sparse_mode = 2
+            self.sparse_mode = 2
 
 
         if not args.mla_fa_divide_qk:

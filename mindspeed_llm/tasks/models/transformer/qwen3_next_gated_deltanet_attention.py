@@ -1,4 +1,5 @@
 # Copyright (c) 2024, HUAWEI CORPORATION.  All rights reserved.
+import os
 from dataclasses import dataclass
 from typing import Union
 
@@ -202,6 +203,128 @@ def torch_recurrent_gated_delta_rule(
     return core_attn_out, last_recurrent_state
 
 
+# GDN_IMPL=fla (11-17): engineering replacement of the chunk GDN core by the
+# fla-npu fused AscendC kernel (fork c50cec1d == upstream HEAD; survey:
+# structure/docs/fla_npu_gdn_survey.md). 910B hard walls: K=V=128, chunk 64,
+# BF16, dense — b1' (b1p) resharded to 8h@128 precisely to sit inside them;
+# arms with other shapes must keep the triton path (per-call asserts below).
+# Clean-regime microbench B4 T4096 H4: train step 3.0 vs 9.8 ms = 3.3x; fwd o
+# rel 4.1e-3 vs fp64 gold, bwd all in band. Same math, same weights ->
+# engineering A/B: loss must track the triton base arm within bf16
+# kernel-numerics noise.
+_GDN_IMPL = os.environ.get("GDN_IMPL", "triton")
+if _GDN_IMPL not in ("triton", "fla"):
+    raise AssertionError(f"GDN_IMPL must be triton or fla, got '{_GDN_IMPL}'")
+if _GDN_IMPL == "fla":
+    # fla-npu fused GDN custom op: same import-order rule as the conv kernel
+    # (gated_short_conv_attention.py). The MindSpeed-LLM import chain PREPENDS
+    # stale vllm-ascend vendors (which ship their own old
+    # ChunkGatedDeltaRule* ops) to ASCEND_CUSTOM_OPP_PATH; whoever sits AHEAD
+    # at NPU-context init wins every symbol. fla_npu's import re-prepends its
+    # embedded OPP, so importing it after the MS chain keeps the fork build
+    # first — and one benign call must land at the import-chain END
+    # (pretrain_gpt.py module body bottom), because later chain activity
+    # resets the op host state. The import-time call below is only the
+    # fail-fast startup check; the inoculating call is the chain-tail one.
+    # Both run a NUMERICAL self-check: for GDN a poisoned vendor resolution
+    # is SILENT (o rel ~1.0, no error code), unlike conv W7's 561002.
+    from fla_npu.ops import ascendc as _ascendc  # noqa: F401,E402
+
+    class _FlaGDN(torch.autograd.Function):
+        """fla-npu fused chunk GDN as an autograd piece (fwd has none).
+
+        The composite bwd must be fed the fwd's RECOMPUTED inputs, not the
+        raw ones (survey §3.2): q/k = q_hat/k_hat (out[6]/out[7]), g =
+        g_cumsum (out[2]), A as-is (out[3]) plus q_rstd/k_rstd (out[8]/out[9]);
+        do stays bf16. Feeding raw q/k/g yields gradients off by 1e2..1e9.
+        """
+
+        @staticmethod
+        def forward(ctx, q, k, v, g, beta, scale, chunk_size):
+            out = _ascendc.npu_chunk_gated_delta_rule_fwd(
+                q, k, v, g, beta, chunk_size=chunk_size, scale=scale,
+                use_qk_l2norm_in_kernel=True, layout="BSND")
+            ctx.scale, ctx.chunk_size = scale, chunk_size
+            ctx.save_for_backward(
+                out[6], out[7], v, out[2], beta, out[3], out[8], out[9])
+            ctx.q_dtype, ctx.k_dtype, ctx.v_dtype = q.dtype, k.dtype, v.dtype
+            ctx.g_dtype, ctx.beta_dtype = g.dtype, beta.dtype
+            return out[0].to(q.dtype)
+
+        @staticmethod
+        def backward(ctx, d_o):
+            qh, kh, v, gc, beta, A, q_rstd, k_rstd = ctx.saved_tensors
+            # aclnn layer takes d_o as given (no contiguity guard); the grad
+            # reaching here crosses norm/reshape views upstream, so pin it.
+            d_o = d_o.contiguous()
+            gr = _ascendc.npu_chunk_gated_delta_rule_bwd(
+                qh, kh, v, gc, beta, A, d_o, ctx.scale, chunk_size=ctx.chunk_size,
+                q_rstd=q_rstd, k_rstd=k_rstd, use_qk_l2norm_in_kernel=True,
+                layout="BSND")
+            return (gr[0].to(ctx.q_dtype), gr[1].to(ctx.k_dtype),
+                    gr[2].to(ctx.v_dtype), gr[4].to(ctx.g_dtype),
+                    gr[3].to(ctx.beta_dtype), None, None)
+
+    def _fla_chunk_gated_delta_rule(query, key, value, g, beta, initial_state=None,
+                                    output_final_state=False,
+                                    use_qk_l2norm_in_kernel=True, chunk_size=64):
+        """Drop-in for the triton chunk_gated_delta_rule on the training path."""
+        assert query.shape[-1] == 128 and value.shape[-1] == 128, \
+            "fla-npu fused GDN 910B wall: K=V=128 (b1p resharded for this)"
+        assert chunk_size == 64 and query.dtype == torch.bfloat16, \
+            "fla-npu fused GDN 910B wall: chunk 64 / BF16"
+        # All production lengths are chunk-aligned; the aclnn wrapper derives
+        # ceil(T/64) chunks without visible tail handling, so refuse the
+        # untested remainder case instead of guessing (triton path also
+        # reshapes T to chunk multiples).
+        assert query.shape[1] % chunk_size == 0, \
+            "fla arm: seq len must be a multiple of chunk_size (64)"
+        assert initial_state is None and not output_final_state, \
+            "fla arm: pretraining path only (no initial/final state)"
+        assert use_qk_l2norm_in_kernel, \
+            "fused kernel always l2norms q/k in-kernel"
+        scale = float(key.shape[-1]) ** -0.5
+        o = _FlaGDN.apply(*(x.contiguous() for x in (query, key, value, g, beta)),
+                          scale, chunk_size)
+        return o, None
+
+    def _fla_gdn_prewarm():
+        """One benign fwd+bwd plus a NUMERICAL self-check vs the torch ref.
+
+        A poisoned vendor resolution is silent for GDN (o rel ~1.0), so unlike
+        the conv prewarm the numerical check is not optional: clean regime
+        sits at ~4e-3, a vllm-vendor hijack at ~1.0 — the 2e-2 threshold
+        separates both ways by >25x. CPU-generator tensors touch no global
+        RNG state (arms stay bitwise-comparable).
+        """
+        import torch_npu  # noqa: F401,E402  (torch is npu-aware here)
+
+        gen = torch.Generator(device="cpu").manual_seed(20261117)
+        B, T, H, K = 1, 64, 8, 128   # minimal shapes inside the 910B walls
+        mk = lambda *s, dt=torch.bfloat16: torch.randn(
+            *s, generator=gen, dtype=dt).npu().requires_grad_(True)
+        q, k, v = mk(B, T, H, K), mk(B, T, H, K), mk(B, T, H, K)
+        beta = torch.rand(B, T, H, generator=gen, dtype=torch.bfloat16).npu().requires_grad_(True)
+        g = torch.nn.functional.logsigmoid(
+            torch.rand(B, T, H, generator=gen, dtype=torch.float32)).npu().requires_grad_(True)
+        o = _FlaGDN.apply(q, k, v, g, beta, float(K) ** -0.5, 64)
+        o.backward(torch.randn(B, T, H, K, generator=gen, dtype=torch.bfloat16).npu())
+        torch.npu.synchronize()
+        ref, _ = torch_chunk_gated_delta_rule(
+            q.detach(), k.detach(), v.detach(), g=g.detach(), beta=beta.detach(),
+            initial_state=None, output_final_state=False,
+            use_qk_l2norm_in_kernel=True, chunk_size=64)
+        rel = ((o.float() - ref.float()).norm() / ref.float().norm()).item()
+        if not rel < 2e-2:
+            raise AssertionError(
+                f"fla-npu fused GDN prewarm self-check FAILED: o rel {rel:.3e} "
+                f"(clean ~4e-3, poisoned ~1.0) — stale-vendor hijack of "
+                f"ASCEND_CUSTOM_OPP_PATH; see structure/docs/fla_npu_gdn_survey.md §3")
+        torch.npu.synchronize()
+
+    _fla_gdn_prewarm()
+
+
 class CustomQwen3NextGatedDeltaNetAttention(MegatronModule):
     """Multi-headed attention from 'Attention Is All You Need' paper"""
 
@@ -306,6 +429,12 @@ class CustomQwen3NextGatedDeltaNetAttention(MegatronModule):
             self.chunk_gated_delta_rule = chunk_gated_delta_rule
         else:
             self.chunk_gated_delta_rule = torch_chunk_gated_delta_rule
+        if _GDN_IMPL == "fla":
+            # fused AscendC kernel replaces the chunk core (11-17); the 910B
+            # walls (K=V=128/chunk64/BF16, pretraining path) are asserted
+            # per-call in the wrapper, so a mis-shaped arm fails at its first
+            # GDN layer instead of silently running a different kernel.
+            self.chunk_gated_delta_rule = _fla_chunk_gated_delta_rule
 
         self.recurrent_gated_delta_rule = torch_recurrent_gated_delta_rule
 

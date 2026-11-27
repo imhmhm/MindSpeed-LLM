@@ -153,10 +153,56 @@ def transformer_block_init_wrapper(fn):
     return wrapper
 
 
+def _apply_hybrid_layer_pattern(layer, global_layer_number):
+    """Wire --hybrid-layer-pattern per-layer attention kinds onto built layers.
+
+    'f' layers get hybrid_sliding_window=None (forced full attention even when
+    --sliding-window is set globally); 's' layers get the --sliding-window size.
+    The attribute is consumed by CustomDotProductAttentionImpl.forward (see
+    _effective_sliding_window). Layers without a dot-product core attention
+    (e.g. GDN linear layers) are left untouched.
+    """
+    args = get_args()
+    pattern = getattr(args, 'hybrid_layer_pattern', None)
+    if not pattern:
+        return
+    kind = pattern[global_layer_number - 1]
+    core_attention = getattr(getattr(layer, 'self_attention', None), 'core_attention', None)
+    if core_attention is None:
+        return
+    # CP (ulysses) wraps core_attention in UlyssesContextAttention; the
+    # per-layer window attribute is consumed by the inner impl
+    # (wrapper.local_attn = CPDotProductAttention). Set it on both so the
+    # contract holds with and without CP.
+    targets = [core_attention]
+    inner = getattr(core_attention, 'local_attn', None)
+    if inner is not None:
+        targets.append(inner)
+    targets = [t for t in targets if hasattr(t, 'layer_number')]
+    if not targets:
+        return
+    if kind == 's':
+        for t in targets:
+            t.hybrid_sliding_window = args.sliding_window
+        # SWA halo exchange (--cp-swa-mode=halo): the wrapper checks the
+        # impl's flag and skips the head all2all; the impl then runs the
+        # band halo itself (CPDotProductAttentionImpl._swa_halo_forward).
+        if getattr(args, 'cp_swa_mode', 'gather') == 'halo' and args.context_parallel_size > 1:
+            for t in targets:
+                t.hybrid_swa_halo = True
+    elif kind == 'f':
+        for t in targets:
+            t.hybrid_sliding_window = None
+
+
 def _transformer_block_build_layers(self):
     args = get_args()
     use_te = args.transformer_impl == "transformer_engine"
     self.attention_layer_type = None
+    # layer_specs is one spec object replicated across layers, so any per-layer
+    # swap below mutates it for ALL later layers; keep a pristine copy of the
+    # attention spec to restore on non-swapped layers.
+    self._pristine_self_attention_spec = None
 
     def build_layer(layer_spec, layer_number):
         global_layer_number = _get_layer_offset(args) + layer_number
@@ -185,14 +231,55 @@ def _transformer_block_build_layers(self):
         elif args.full_attention_interval and self.attention_layer_type == "full_attention":
             layer_spec.submodules.self_attention = full_attention_spec
 
+        # --hybrid-layer-pattern conv layers ('c'): swap the token mixer to the
+        # gated short conv and, for iso-param, give conv layers a larger FFN
+        # (--conv-ffn-hidden-size; conv block is lighter than a GQA block).
+        conv_ffn_override = None
+        if getattr(args, 'hybrid_layer_pattern', None):
+            if self._pristine_self_attention_spec is None:
+                self._pristine_self_attention_spec = copy.deepcopy(layer_spec.submodules.self_attention)
+            if args.hybrid_layer_pattern[global_layer_number - 1] == 'c':
+                from mindspeed_llm.tasks.models.transformer.gated_short_conv_attention import (
+                    gated_short_conv_attention_spec,
+                )
+                layer_spec.submodules.self_attention = gated_short_conv_attention_spec
+                conv_ffn_override = args.conv_ffn_hidden_size
+            else:
+                # restore the attention spec an earlier 'c' layer swapped away
+                layer_spec.submodules.self_attention = self._pristine_self_attention_spec
+
         # For noop layer
         if args.noop_layers and isinstance(args.noop_layers, set) and global_layer_number - 1 in args.noop_layers:
             return NoopTransformerLayer(global_layer_number)
-        return build_module(
-            layer_spec,
-            config=self.config,
-            layer_number=layer_number,
-        )
+        try:
+            if conv_ffn_override is not None:
+                # Only this layer's MLP consumes config.ffn_hidden_size at
+                # construction time; restore immediately so later layers (and
+                # anything else reading config) see the global value.
+                ffn_backup = self.config.ffn_hidden_size
+                self.config.ffn_hidden_size = conv_ffn_override
+            layer = build_module(
+                layer_spec,
+                config=self.config,
+                layer_number=layer_number,
+            )
+        finally:
+            if conv_ffn_override is not None:
+                self.config.ffn_hidden_size = ffn_backup
+        _apply_hybrid_layer_pattern(layer, global_layer_number)
+        # Per-layer KIND tag for RECOMPUTE_LAYER_KINDS selective recompute
+        # (structure/ 11-18; consumed in mcore TransformerBlock.
+        # _checkpointed_forward). Tags mirror the build-time spec choice:
+        # qwen3_next interval arms -> 'linear_attention' (GDN) / 'full_attention';
+        # hybrid-pattern arms -> 'conv' for 'c' layers; plain GQA -> 'attn'.
+        if args.full_attention_interval:
+            layer._ms_layer_kind = self.attention_layer_type
+        elif getattr(args, 'hybrid_layer_pattern', None) and \
+                args.hybrid_layer_pattern[global_layer_number - 1] == 'c':
+            layer._ms_layer_kind = 'conv'
+        else:
+            layer._ms_layer_kind = 'attn'
+        return layer
 
     # offset is implicit in TransformerLayer
     self.layers = torch.nn.ModuleList(

@@ -1,0 +1,130 @@
+## s1-v2 structure experiment: b1_gdn2to1 (8x GDN W1024 + 4x gated attn, interval 3) pretrain config.
+## Args copied verbatim from experiments/structure/pretrain_s1v2.sh MODE=b1_gdn2to1
+## (qwen3_next spec, FFN 4288 iso-param compensation); alignment smoke must match EXACTLY.
+entry: pretrain_gpt.py
+model_name: ailab_slm_0_5b
+load_name: ""
+load_iter: ""
+dataset_name: ""
+data_prefixes_and_weights: []
+tokenizer_tag: ailab_slm
+is_pretrain_data: true
+is_pack_varlen_data: false
+
+huashan_obs_mtp_task: ""
+huashan_obs_ml_data: ""
+
+mount_dataset_mtp_task: ""
+mount_dataset_ml_data: ""
+
+copy_data_to_cache: false
+
+enable_tensorboard: true
+enable_swanlab: false
+
+sync_ckpt:
+  enable: false
+
+mcore2hf_after_training:
+  iters: []
+
+## ============ mindspeed-llm training args ============
+## ---- structure: b1 = 8x GDN(W1024) + 4x gated full-attn (interval 3) ----
+spec: [mindspeed_llm.tasks.models.spec.qwen3_next_spec, layer_spec]
+group-query-attention: true
+num-query-groups: 2
+num-attention-heads: 16
+
+num-layers: 12
+hidden-size: 1024
+ffn-hidden-size: 4288
+full-attention-interval: 3
+mamba-d-conv: 4
+mamba-expand: 1
+mamba-chunk-size: 64
+linear-key-head-dim: 256
+linear-num-key-heads: 4
+linear-num-value-heads: 4
+linear-value-head-dim: 256
+partial-rotary-factor: 0.25
+use-triton-gdn: true
+loss-compute-mode: default
+loss-chunk-size: 1024
+no-enable-linear-qkv: true
+
+## ---- optimizer (anchor: AdamW; sweeps override optimizer=/lr=/min-lr=) ----
+optimizer: adam
+adam-beta1: 0.9
+adam-beta2: 0.95
+weight-decay: "1e-1"
+clip-grad: 1.0
+use-distributed-optimizer: true
+
+## ---- parallelism / impl ----
+tensor-model-parallel-size: 1
+pipeline-model-parallel-size: 1
+transformer-impl: local
+distributed-backend: nccl
+
+## ---- tokenizer / mcore ----
+use-mcore-models: true
+tokenizer-type: PretrainedFromHF
+tokenizer-not-use-fast: true
+tokenizer-name-or-path: ""
+make-vocab-size-divisible-by: 1
+padded-vocab-size: 64512
+
+## ---- seq / batch ----
+seq-length: 4096
+max-position-embeddings: 4096
+micro-batch-size: 6
+global-batch-size: 24
+
+## ---- arch common (qwen3 family, tied via untie default False) ----
+disable-bias-linear: true
+position-embedding-type: rope
+use-rotary-position-embeddings: true
+rotary-base: 10000
+normalization: RMSNorm
+swiglu: true
+use-fused-swiglu: true
+rmsnorm-weight-in-fp32: true
+add-rmsnorm-offset: true
+attention-softmax-in-fp32: true
+no-masked-softmax-fusion: true
+no-gradient-accumulation-fusion: true
+qk-layernorm: true
+norm-epsilon: "1e-06"
+init-method-std: 0.01
+
+## ---- kernels ----
+use-flash-attn: true
+use-fused-rotary-pos-emb: true
+
+## ---- train schedule (anchor; sweeps override) ----
+train-iters: 20400
+lr: "3e-4"
+min-lr: "3e-5"
+lr-warmup-iters: 1024
+lr-decay-style: cosine
+attention-dropout: 0.0
+hidden-dropout: 0.0
+initial-loss-scale: 4096
+seed: 42
+bf16: true
+
+## ---- data / output ----
+split: "98,2,0"
+data-path: []
+log-interval: 10
+save-interval: 5000
+eval-interval: 1000
+eval-iters: 20
+log-timers-to-tensorboard: true
+tensorboard-dir: ""
+ckpt-assume-constant-structure: true
+no-load-optim: true
+no-load-rng: true
+ckpt-format: torch           ## GDN hybrid stack: dist-ckpt sharding holes (README known-issue 1)
+load: ""
+save: ""

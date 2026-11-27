@@ -107,7 +107,8 @@ def model_provider(pre_process=True, post_process=True) -> Union[GPTModel, megat
             post_process=post_process
         )
 
-    return model
+    from mindspeed_llm.training.param_freeze import apply_param_freeze
+    return apply_param_freeze(model)
 
 
 def get_batch(data_iterator):
@@ -308,6 +309,39 @@ def main():
              model_provider,
              ModelType.encoder_or_decoder,
              forward_step)
+
+
+# CONV_CASCADE_IMPL=fla / CONV_SINGLE_IMPL=fla (11-16/11-17): the fla-npu
+# CausalConv1d custom op needs one benign call AFTER the whole import chain
+# above settles. A call at gated_short_conv_attention import time (mid-chain)
+# does NOT inoculate — the chain resets the op host state afterwards and the
+# first training conv dies with aclnnCausalConv1dGetWorkspaceSize 561002
+# (tiling GetAttrsInfo error, 4/4 ranks). A call here (module body end ==
+# import-chain end, the timing an entry-wrapper A/B validated 2/2 PASS vs 0/1
+# mid-chain) locks the healthy op state in for the whole run. RNG-isolated:
+# CPU generator, fixed seed.
+if os.environ.get("CONV_CASCADE_IMPL", "") == "fla" or \
+        os.environ.get("CONV_SINGLE_IMPL", "") == "fla":
+    from mindspeed_llm.tasks.models.transformer.gated_short_conv_attention import (
+        _fla_conv_prewarm,
+    )
+
+    _fla_conv_prewarm()
+
+
+# GDN_IMPL=fla (11-17): the fla-npu fused GDN op obeys the SAME chain-tail
+# rule as the conv kernel above (import order + benign call after the chain
+# settles; mechanism in gated_short_conv_attention.py and
+# structure/docs/fla_npu_gdn_survey.md §3). Unlike conv, a poisoned vendor
+# resolution is SILENT for GDN — the chain-tail prewarm therefore carries a
+# numerical self-check vs the torch reference and refuses to start (all
+# ranks, before any training step) if the fused output is off.
+if os.environ.get("GDN_IMPL", "") == "fla":
+    from mindspeed_llm.tasks.models.transformer.qwen3_next_gated_deltanet_attention import (
+        _fla_gdn_prewarm,
+    )
+
+    _fla_gdn_prewarm()
 
 
 if __name__ == "__main__":

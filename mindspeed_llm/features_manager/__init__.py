@@ -88,6 +88,8 @@ from mindspeed_llm.features_manager.transformer.flash_attention.reset_attention_
 from mindspeed_llm.features_manager.transformer.mtp import MultiTokenPredictionFeature
 from mindspeed_llm.features_manager.transformer.multi_latent_attention.mla_feature import MLAFeature
 from mindspeed_llm.features_manager.transformer.qwen3_next_attention.qwen3_next_feature import Qwen3NextFeature
+from mindspeed_llm.features_manager.transformer.hybrid_layer_pattern.hybrid_layer_pattern_feature import HybridLayerPatternFeature
+from mindspeed_llm.features_manager.transformer.inkling_sconv.inkling_sconv_feature import InklingSConvFeature
 from mindspeed_llm.features_manager.transformer.transformer_block import TransformerBlockFeature
 from mindspeed_llm.features_manager.pipeline_parallel.num_layer_list import NumLayerListFeature
 from mindspeed_llm.features_manager.ai_framework.ms_patch_feature import MindSporePatchFeature
@@ -130,6 +132,8 @@ def add_megatron_basic_features(features_list: List[MindSpeedFeature]):
             MegatronBasicFeature(),
             TransformerEngineBasicFeature(),
             Qwen3NextFeature(),
+            HybridLayerPatternFeature(),
+            InklingSConvFeature(),
             ChunkLossFeature(),
             MuonOptimizerFeature(),
         ]
