@@ -4,9 +4,9 @@ import json
 import os
 
 import torch
+from experiments.decoder_loop import parity, middle_residual_parity
 from megatron.core.inference.contexts.static_context import StaticInferenceContext
 from megatron.training import get_args
-from experiments.decoder_loop import parity, middle_residual_parity
 from experiments.decoder_loop.middle_residual_spec import get_half_add
 
 
