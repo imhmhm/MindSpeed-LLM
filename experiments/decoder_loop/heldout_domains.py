@@ -77,6 +77,10 @@ def main():
         hook.remove()
     torch.distributed.all_reduce(load)
     torch.distributed.all_reduce(overlap)
+    transfer = None
+    if manifest := os.environ.get("AILAB_TRANSFER_MANIFEST"):
+        from experiments.decoder_loop.transfer_probes import evaluate
+        transfer = evaluate(model, manifest, rank, size)
     if rank == 0:
         total = sum(len(record["offsets"])*4096 for record in records)
         counts = load.cpu().numpy()
@@ -95,7 +99,12 @@ def main():
         payload.update(framework_entry=str(Path(pretrain_gpt.__file__).resolve()),
                        scorer_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                        hybrid_pattern=getattr(args,"hybrid_layer_pattern",None))
-        Path(os.environ["PROBE_OUTPUT"]).write_text(json.dumps(payload, indent=2)+"\n")
+        if transfer is not None:
+            payload["transfer"] = transfer
+        out = Path(os.environ["PROBE_OUTPUT"])
+        tmp = out.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2)+"\n")
+        tmp.replace(out)
     torch.distributed.destroy_process_group()
 
 
