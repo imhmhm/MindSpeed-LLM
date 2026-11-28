@@ -7,11 +7,11 @@ import torch
 from experiments.decoder_loop import parity, middle_residual_parity
 from megatron.core.inference.contexts.static_context import StaticInferenceContext
 from megatron.training import get_args
-from experiments.decoder_loop.middle_residual_spec import get_half_add
 
 
 @torch.no_grad()
 def check_hybrid(model):
+    from experiments.decoder_loop.middle_residual_spec import get_half_add
     args = get_args()
     if args.hybrid_layer_pattern != "fcsf":
         raise ValueError("Probe requires full, convolution, sliding window, full")
