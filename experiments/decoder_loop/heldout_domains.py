@@ -23,7 +23,7 @@ def main():
     assert size == 8 and parallel_state.get_expert_model_parallel_world_size() == size
     folder = Path(os.environ["PROBE_CHECKPOINT"])
     step = int((folder/"latest_checkpointed_iteration.txt").read_text())
-    assert step == 6104
+    assert step == int(os.environ.get("PROBE_STEP", "6104"))
     state = torch.load(get_checkpoint_name(str(folder), step), mmap=True, map_location="cpu", weights_only=False)
     assert getattr(state["args"], "decoder_loop", None) == getattr(args, "decoder_loop", None)
     assert state["iteration"] == step
