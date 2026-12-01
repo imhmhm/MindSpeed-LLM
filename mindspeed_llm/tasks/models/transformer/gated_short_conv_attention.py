@@ -408,10 +408,10 @@ class CustomGatedShortConvAttention(MegatronModule):
                         else _conv_interior)
             interior_args = (self.conv1d.weight, self.kernel_size)
         context = inference_context if inference_context is not None else inference_params
-        if context is not None and hasattr(context, "decoder_loop_visit"):
+        if context is not None:
             if self.training or not context.is_static_batching() or self.cp_size != 1 or self.tp_size != 1 or self.cascade:
-                raise ValueError("Cached loop convolution requires eval, static batching, TP1/CP1 and a single FIR")
-            y = cached_gated_conv(bcx, self.conv1d.weight, context)
+                raise ValueError("Cached hybrid convolution requires eval, static batching, TP1/CP1 and a single FIR")
+            y = cached_gated_conv(bcx, self.conv1d.weight, context, self.layer_number)
         elif _INTERIOR_RECOMPUTE and torch.is_grad_enabled() and bcx.requires_grad:
             # same math, recompute-on-backward: frees bx/conv_out (see header)
             y = checkpoint(interior, bcx, *interior_args, use_reentrant=False)

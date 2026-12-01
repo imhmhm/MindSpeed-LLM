@@ -27,8 +27,7 @@ def check():
             for end in (2, 3, 11, 39, 40, 64):
                 ctx.sequence_len_offset = start
                 for slot, x in inputs.items():
-                    ctx.decoder_loop_visit = slot
-                    outputs[slot].append(cached_gated_conv(x[:, start:end], kernel.weight, ctx))
+                    outputs[slot].append(cached_gated_conv(x[:, start:end], kernel.weight, ctx, slot))
                 start = end
             for slot in (2, 4):
                 full = torch.cat(outputs[slot], dim=1)
@@ -36,12 +35,11 @@ def check():
             # Reset with just one live batch row, then reorder rows before continuing.
             ctx.reset()
             ctx.batch_size_offset = 1
-            ctx.decoder_loop_visit = 2
-            cached_gated_conv(inputs[2][1:, :5], kernel.weight, ctx)
+            cached_gated_conv(inputs[2][1:, :5], kernel.weight, ctx, 2)
             ctx.swap_key_value_dict([1, 0])
             ctx.batch_size_offset = 0
             ctx.sequence_len_offset = 5
-            swapped = cached_gated_conv(inputs[2][1:, 5:10], kernel.weight, ctx)
+            swapped = cached_gated_conv(inputs[2][1:, 5:10], kernel.weight, ctx, 2)
             torch.testing.assert_close(swapped, expected[2][1:, 5:10], atol=1e-5, rtol=1e-5)
             errors[str(dtype)] = dict(max_abs=float(max((torch.cat(outputs[s], dim=1)-expected[s]).abs().max() for s in outputs)),
                                       batch_reorder_max_abs=float((swapped-expected[2][1:, 5:10]).abs().max()))

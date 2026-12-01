@@ -10,7 +10,7 @@ from megatron.training import get_args
 
 
 @torch.no_grad()
-def check_hybrid(model):
+def check_hybrid_mode(model):
     from experiments.decoder_loop.middle_residual_spec import get_half_add
     args = get_args()
     if args.hybrid_layer_pattern != "fcsf":
@@ -38,6 +38,10 @@ def check_hybrid(model):
         args.use_kv_cache = False
         full = model(tokens, positions, None).float()
         args.use_kv_cache = True
+        prompt_ctx = StaticInferenceContext(1, 128)
+        prompt = model(tokens[:, :32].contiguous(), positions[:, :32], None, inference_context=prompt_ctx).float()
+        expected = full[:, :32]
+        errors["long_prefill"] = float(((prompt-expected).norm(dim=-1) / expected.norm(dim=-1).clamp_min(1e-12)).max())
         start = 0
         for end in (3, 24, 25, 61, 72):
             context.sequence_len_offset = start
@@ -47,19 +51,34 @@ def check_hybrid(model):
             by_position = (part-expected).norm(dim=-1) / expected.norm(dim=-1).clamp_min(1e-12)
             errors[f"{start}:{end}"] = float(by_position.max())
             start = end
-        conv = [context.key_value_memory_dict[key][0] for key in (2, 4)]
+        conv_slots = [2, 4] if args.decoder_loop else [2]
+        attn_slots = [1, 3, 5, 6] if args.decoder_loop else [1, 3, 4]
+        conv = [context.key_value_memory_dict[key][0] for key in conv_slots]
         assert all(v.shape == (6, 1, args.hidden_size) for v in conv)
-        assert conv[0].data_ptr() != conv[1].data_ptr()
-        assert set(context.key_value_memory_dict) == set(range(1, 7))
+        assert len({v.data_ptr() for v in conv}) == len(conv)
+        assert set(context.key_value_memory_dict) == set(conv_slots + attn_slots)
         evidence = dict(cached_logits_max_token_relative_l2=errors, residual_factor=0.5 if scaled else 1.0,
-                        conv_slots=[2, 4], attention_slots=[1, 3, 5, 6], cache_router_dtype="fp32")
-        Path(os.environ["PARITY_RESULT"]).with_suffix(".cache.json").write_text(json.dumps(evidence, indent=2)+"\n")
+                        conv_slots=conv_slots, attention_slots=attn_slots, cache_router_dtype="fp32")
         if max(errors.values()) > 0.02:
             raise ValueError(f"Cached logits differ from full sequence: {errors}")
     finally:
         args.use_kv_cache = original_cache
         model.config.moe_router_dtype = original_dtype
         model.train()
+    return evidence
+
+
+def check_hybrid(model):
+    args = get_args()
+    loop = args.decoder_loop
+    try:
+        repeated = check_hybrid_mode(model)
+        args.decoder_loop = None
+        ordinary = check_hybrid_mode(model)
+    finally:
+        args.decoder_loop = loop
+    evidence = dict(**repeated, ordinary_hybrid=ordinary)
+    Path(os.environ["PARITY_RESULT"]).with_suffix(".cache.json").write_text(json.dumps(evidence, indent=2)+"\n")
     return evidence
 
 

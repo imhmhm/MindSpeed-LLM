@@ -410,8 +410,7 @@ class CustomDotProductAttentionImpl:
         if hasattr(args, 'use_kv_cache') and args.use_kv_cache:
             query, key, value = [rearrange(x, 's b h -> b s h') for x in [query, key, value]]
 
-            cached_hybrid = (getattr(args, "decoder_loop", None)
-                             and hybrid_window is not _HYBRID_WINDOW_UNSET)
+            cached_hybrid = hybrid_window is not _HYBRID_WINDOW_UNSET and pse is None
             if cached_hybrid and key.shape[1] > query.shape[1]:
                 # Each suffix query is aligned to the right edge of its cached prefix.
                 # At position t the training band pre=W includes t-W through t.

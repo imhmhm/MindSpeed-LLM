@@ -9,7 +9,7 @@ def mix_key(key, weight, context=None, layer=None):
     else:
         if not context.is_static_batching():
             raise ValueError("K lag-1 requires a static inference cache")
-        slot = ("raw_key_lag1", layer)
+        slot = ("raw_key_lag1", getattr(context, "decoder_loop_visit", layer))
         memory = context.key_value_memory_dict
         if slot not in memory:
             if context.sequence_len_offset:
