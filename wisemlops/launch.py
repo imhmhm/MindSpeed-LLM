@@ -15,7 +15,7 @@ import moxing as mox
 
 ## top-level config keys that are NOT mindspeed-llm training args (not rendered to the entry script)
 STRUCTURAL_KEYS = {
-    "entry", "sync_ckpt", "copy_data_to_cache", "mcore2hf_after_training",
+    "entry", "sync_ckpt", "copy_data_to_cache", "mcore2hf_after_training", "mount_checkpoint_save_dir",
     "model_name", "load_name", "load_iter",
     "dataset_name", "data_prefixes_and_weights", "is_pretrain_data", "is_pack_varlen_data",
     "train_dataset_name", "train_data_prefixes_and_weights",
@@ -239,7 +239,12 @@ def pre_tasks(cfg, rest=None):
     ckpt_tag = get_ckpt_tag(load_name)
     job_name = f"{job_name_prefix}_{job_timestamp}__{model_name}__{ckpt_tag}"
     
-    ckpt_save_cache_dir = f"/cache/outputs/ckpt/mcore/{job_name}"
+    ckpt_save_cache_dir = cfg.get("mount_checkpoint_save_dir")
+    if ckpt_save_cache_dir:
+        if use_obs or cfg.get("sync_ckpt", {}).get("enable", False):
+            raise ValueError("Direct mounted checkpoint writes require USE_OBS=0 and sync_ckpt.enable=false")
+    else:
+        ckpt_save_cache_dir = f"/cache/outputs/ckpt/mcore/{job_name}"
     os.makedirs(ckpt_save_cache_dir, exist_ok=True)
     cfg.save = ckpt_save_cache_dir
     ckpt_save_dst_dir = f"{mtp_task_dir_root}/ckpt/mcore/{job_name}"

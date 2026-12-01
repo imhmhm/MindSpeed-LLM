@@ -1,0 +1,84 @@
+{
+  "tokenizer_sha256": "2ef21a2a8d1fa30943f9c95e04da3ab1b7122489306da924ded303852e1e3700",
+  "splits": {
+    "train": {
+      "samples": 24413952,
+      "index_sha256": "6b3f98c9ec7cd527a8cfe548179e091c1f52dd8e8c129c35fd873f500d86eb6d"
+    },
+    "valid": {
+      "samples": 16384,
+      "index_sha256": "8cf7bce5d18073376a5d6495cc127b949273d0db4655e02b97c2c102f322befa"
+    }
+  },
+  "sources": [
+    {
+      "prefix": "dclm_top10/dclm_top_0_text",
+      "weight": 1.0,
+      "tokens": 107586195419,
+      "sampled_sha256": "1e01984ead33a565a3c0814615e687a45497357672b51b0f8bf386357e69296c",
+      "train_index_sha256": "fdf245217676afdf01366a8c75030b02254c26e7eb19353e34ba759e5ad88b96",
+      "valid_index_sha256": "0c3b0b1fc78c843bf914e3cb7c1d562b4fe19583393a4125312dd7e153b0b2d9"
+    },
+    {
+      "prefix": "siye_zh_edu_4p_combin/all_r13_b9_4plus_v0_text",
+      "weight": 1.0,
+      "tokens": 77476810686,
+      "sampled_sha256": "e71fcaa7af4a9bfb0af94ed49b55df8bc2114d2b07f914509b38da9effcbc3f9",
+      "train_index_sha256": "3fc3475109ae8b74b1d75419220eb3b7bed90ecf689f60c1efca314bb7e4c7ec",
+      "valid_index_sha256": "0539459f506aee9ade9024499f066594ff8c7c43f32336a377c1610dc4170b3b"
+    },
+    {
+      "prefix": "stack_edu/stack_edu_all_text",
+      "weight": 1.0,
+      "tokens": 164842409801,
+      "sampled_sha256": "e5a3fe58b3cf8d21835f4ec7130286a678430a71bed74cb0a9ab9b01e8f476b3",
+      "train_index_sha256": "f9e6c0d329d2ef1ef2f3aaba85c589d99874497997542dd13350bca3b67b0e69",
+      "valid_index_sha256": "07e6b879464a6c92fdb1139efc63121c61281dab93f1b5e98d91e371c06f9a65"
+    },
+    {
+      "prefix": "megamath/megamath_web_0_text",
+      "weight": 0.4,
+      "tokens": 65184326534,
+      "sampled_sha256": "be3612af5d8ec82aab12e55852b2115716deaf0e5c8eacab341fe0d87ddef2da",
+      "train_index_sha256": "f222c85addb17e1944d8f465594b871742d4d12ea087ac05a4b4cb6dfaaa6388",
+      "valid_index_sha256": "65fce76d188d97b964f82956cfdddc0e398472f7598ec86c8d35a6ff84302806"
+    },
+    {
+      "prefix": "megamath/megamath_web_1_text",
+      "weight": 0.4,
+      "tokens": 65202981883,
+      "sampled_sha256": "0dd930c6f7f4d1dfc587b6d5a81f06448cc104a0856bd3586dd16f2389e22e8d",
+      "train_index_sha256": "306e946eec93467ffe4ec94a9e4239f9d85af05c37a69887a2e075413061868a",
+      "valid_index_sha256": "c3973a639f2c545875a0614dd4d3ce5c37493fb7974944430b09635593c28b3c"
+    },
+    {
+      "prefix": "data_contamination_strict/exams_zh_clean_text",
+      "weight": 0.05,
+      "tokens": 5690550943,
+      "sampled_sha256": "c119826c064fd39d9bbd8a3f1ab601da8a23c19bb221a37da94073c52153e7f3",
+      "train_index_sha256": "eb9da35eca3be3cbbe7cdd30466db7c37f57caffb6df79be654b5ac6f7fc4c44",
+      "valid_index_sha256": "d4ab6246bd1f0f1b82c7e393faf6376de6ecb004d4b3d53c843e555705e8abeb"
+    },
+    {
+      "prefix": "data_contamination_strict/siye_exams_zh_new_clean_text",
+      "weight": 0.1,
+      "tokens": 11149216967,
+      "sampled_sha256": "b72ab093b81afb8a2826bc7f6305d3ab3bcc05b4a9d92bba38ed150519d67904",
+      "train_index_sha256": "327f314d006ce53597ee9aa80497eae26505faab735a358e2671afe36c834129",
+      "valid_index_sha256": "408d31f650d0f3ae1418aeb1290f34e52395c5a99dfa8dfb5ff7f3b872ca275f"
+    },
+    {
+      "prefix": "data_contamination_strict/siye_exams_en_wony_clean_text",
+      "weight": 0.05,
+      "tokens": 8089577070,
+      "sampled_sha256": "e942f2b5d27aa542bf0e91a3fe9734ce15337b57c9edaf11b011cceff6960f71",
+      "train_index_sha256": "2c375cf007420838e13bb66367fcc30d11f6d76f38d000f8af17b7673ef600c4",
+      "valid_index_sha256": "a737f4e62f71e6dd36436a25cf777557e734b8cc1d06b62cfedcf71ea082b6cf"
+    }
+  ],
+  "panel_sha256": {
+    "frozen_windows.json": "c878552dddf251efa53bd62216fc6c871162844b6988b8a0a16a658bfd88d61d",
+    "transfer_inputs.json": "61e9713a6317cd68d807560f094cc143af9b5e663ae7dde6366324c736f6de8b",
+    "transfer_inputs.npz": "cc046e2d2f5309eab6a7f6e58df6c6f66afdc18acf9d2331e93178c857cb6433"
+  }
+}

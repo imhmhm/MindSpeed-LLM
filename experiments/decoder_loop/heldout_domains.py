@@ -20,13 +20,17 @@ def main():
     args = get_args()
     rank = torch.distributed.get_rank()
     size = torch.distributed.get_world_size()
-    assert size == 8 and parallel_state.get_expert_model_parallel_world_size() == size
+    if size not in (8, 16, 32) or parallel_state.get_expert_model_parallel_world_size() != 8:
+        raise ValueError("The 32-window panel supports 8, 16 or 32 ranks with EP8")
     folder = Path(os.environ["PROBE_CHECKPOINT"])
     step = int((folder/"latest_checkpointed_iteration.txt").read_text())
-    assert step == int(os.environ.get("PROBE_STEP", "6104"))
+    if step != int(os.environ.get("PROBE_STEP", "6104")):
+        raise ValueError(f"Unexpected checkpoint step {step}")
     state = torch.load(get_checkpoint_name(str(folder), step), mmap=True, map_location="cpu", weights_only=False)
-    assert getattr(state["args"], "decoder_loop", None) == getattr(args, "decoder_loop", None)
-    assert state["iteration"] == step
+    if state["iteration"] != step or getattr(state["args"], "decoder_loop", None) != getattr(args, "decoder_loop", None):
+        raise ValueError("Checkpoint iteration or decoder loop differs from scoring configuration")
+    if getattr(state["args"], "hybrid_layer_pattern", None) != getattr(args, "hybrid_layer_pattern", None):
+        raise ValueError("Checkpoint and scoring model have different mixer patterns")
     model = model_provider().bfloat16().npu().eval()
     model.load_state_dict(state["model"], strict=True)
     del state
@@ -56,9 +60,16 @@ def main():
         return callback
     hooks = [layer.mlp.router.register_forward_hook(capture(i)) for i,layer in enumerate(model.decoder.layers)]
     for record in records:
-        data = np.memmap(Path("/cache/inputs/data")/(record["prefix"]+".bin"), dtype="<u2", mode="r")
+        data = np.memmap(Path(os.environ.get("PROBE_DATA_ROOT", "/cache/inputs/data"))/(record["prefix"]+".bin"), dtype="<u2", mode="r")
         offsets = record["offsets"]
-        assert len(offsets) % size == 0
+        if len(offsets) != 32:
+            raise ValueError("Expected 32 frozen windows per domain")
+        if rank == 0:
+            digest = hashlib.sha256()
+            for offset in offsets:
+                digest.update(data[offset:offset+4097].tobytes())
+            if digest.hexdigest() != record["sha256"]:
+                raise ValueError(f"Frozen scoring windows changed for {record['prefix']}")
         ce = []
         for base in range(0, len(offsets), size):
             offset = offsets[base + rank]
