@@ -18,6 +18,25 @@ class RerankerFeature(MindSpeedFeature):
         if args.reranker_positive_token == args.reranker_negative_token:
             raise ValueError('--reranker-positive-token and --reranker-negative-token '
                              'must differ')
+        if args.reranker_margin < 0:
+            raise ValueError('--reranker-margin must be >= 0')
+        if args.reranker_pointwise_weight < 0 or args.reranker_rank_weight < 0:
+            raise ValueError('--reranker-pointwise-weight / --reranker-rank-weight must be >= 0')
+        if args.reranker_loss_type in ('pointwise_batchhard', 'pointwise_softplus') and (
+                args.reranker_pointwise_weight + args.reranker_rank_weight <= 0):
+            raise ValueError('--reranker-pointwise-weight + --reranker-rank-weight must be > 0')
+        if (args.reranker_loss_type == 'pointwise' and args.reranker_pointwise_weight <= 0
+                and args.reranker_teacher_weight <= 0):
+            raise ValueError('--reranker-loss-type pointwise needs --reranker-pointwise-weight > 0 '
+                             '(or a teacher term), otherwise the loss is identically 0')
+        if args.reranker_teacher_weight < 0:
+            raise ValueError('--reranker-teacher-weight must be >= 0')
+        if args.reranker_teacher_margin_cap <= 0 or args.reranker_teacher_eps < 0:
+            raise ValueError('--reranker-teacher-margin-cap must be > 0 and '
+                             '--reranker-teacher-eps must be >= 0')
+        if args.reranker_teacher_weight > 0 and args.reranker_loss_type == 'listwise':
+            raise ValueError('--reranker-teacher-weight needs a pointwise loss type '
+                             '(pointwise / pointwise_batchhard / pointwise_softplus)')
 
     def register_args(self, parser: ArgumentParser):
         group = parser.add_argument_group(title=self.feature_name)
@@ -26,11 +45,64 @@ class RerankerFeature(MindSpeedFeature):
                                 'variable: 1 pos + 1~N neg). Must match preprocess_data_'
                                 'reranker.py --max-negatives.')
         group.add_argument('--reranker-loss-type', type=str, default='listwise',
-                           choices=['listwise', 'pointwise'],
+                           choices=['listwise', 'pointwise', 'pointwise_batchhard',
+                                    'pointwise_softplus'],
                            help='listwise: in-group softmax CE on the positive position '
                                 '(= swift listwise_reranker); pointwise: per-sequence BCE '
                                 'on the yes-no score (= swift pointwise_reranker, the '
-                                'Qwen3-Reranker official SFT objective).')
+                                'Qwen3-Reranker official SFT objective; the strict baseline '
+                                'for the metric-loss runs); pointwise_batchhard: pointwise '
+                                'BCE + batch-hard hinge [m + max_neg - min_pos]_+ on each '
+                                'mixed group; pointwise_softplus: pointwise BCE + softplus(m '
+                                '- (s_pos - s_neg)) averaged over all pos/neg pairs of each '
+                                'mixed group (soft batch-hard, comparison). Per-sequence '
+                                'labels come from the labels stream (preprocess '
+                                '--emit-labels); legacy 1-pos data is read as first row = '
+                                'positive. Pure (all-pos / all-neg) groups contribute the '
+                                'pointwise term only.')
+        group.add_argument('--reranker-pointwise-weight', type=float, default=1.0,
+                           help='lambda_pw: weight of the per-sequence BCE term in '
+                                'pointwise_batchhard / pointwise_softplus.')
+        group.add_argument('--reranker-rank-weight', type=float, default=0.1,
+                           help='lambda_rank: weight of the metric (batch-hard / softplus) '
+                                'term, averaged over the mixed groups of the micro-batch '
+                                '(pure groups contribute no metric term). Default 0.1 = '
+                                'pointwise : ranking term 10 : 1, the same weighting as '
+                                'Yuanbao-Reranker L_SFT + 0.1 x L_rank (its ranking term is '
+                                'the teacher hinge); ablate 0.1 / 0.3 / 1 with lambda_pw fixed.')
+        group.add_argument('--reranker-margin', type=float, default=2.0,
+                           help='margin m of the batch-hard hinge / softplus metric term, '
+                                'in raw yes-no logit-difference units (batch-hard / softplus '
+                                'losses only). Default 2.0 from the margin measurement in '
+                                'analysis/17_metric_loss/MARGIN_EXPERIMENT.md.')
+        group.add_argument('--reranker-teacher-weight', type=float, default=0.0,
+                           help='lambda_teacher: weight of the teacher relative-supervision '
+                                'term (Yuanbao-Reranker style one-sided hinge on teacher '
+                                'score differences, see gen_reranker_trainer.loss_func). '
+                                'Every train stream needs the teacher_scores stream (preprocess '
+                                '--emit-labels with positive_scores / negative_scores in '
+                                'the records or --teacher-scores-file); valid / test streams '
+                                'may lack it (teacher term = 0 there). 0 = off (default, '
+                                'works with any labels-stream data). Pointwise losses only.')
+        group.add_argument('--reranker-teacher-pairs', type=str, default='pure_groups',
+                           choices=['pure_groups', 'all_groups', 'all_groups_plus_pos_neg',
+                                    'pure', 'all'],
+                           help='which pairs get the teacher term: pure_groups (default) '
+                                '= same-label pairs (pos-pos / neg-neg) inside pure '
+                                '(all-pos / all-neg) groups only, where the yes/no labels '
+                                'carry no in-group order; all_groups = same-label pairs in '
+                                'every group incl. mixed ones; all_groups_plus_pos_neg = '
+                                'all_groups plus the pos-neg pairs whose teacher order '
+                                'agrees with the label (t_pos - t_neg > eps; Yuanbao-'
+                                'Reranker uses all pairs of its 1-pos groups). Legacy '
+                                'aliases: pure = pure_groups, all = all_groups.')
+        group.add_argument('--reranker-teacher-margin-cap', type=float, default=4.0,
+                           help='cap of the per-pair teacher margin min(|t_i - t_j|, cap) '
+                                'in raw teacher yes-no logit-difference units '
+                                '(Yuanbao-Reranker uses 4).')
+        group.add_argument('--reranker-teacher-eps', type=float, default=0.2,
+                           help='pairs with |t_i - t_j| <= eps are skipped (no teacher '
+                                'order; Yuanbao-Reranker uses 0.2).')
         group.add_argument('--reranker-temperature', type=float, default=1.0,
                            help='Softmax temperature of the listwise reranker loss '
                                 '(listwise only).')

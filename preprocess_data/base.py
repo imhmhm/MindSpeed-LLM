@@ -224,6 +224,11 @@ class BasePartition(object):
             for sample in batch.to_pylist():
                 yield sample
 
+    def _jsonl_row_iter(self, fin, input_file_path):
+        ## hook: per-line iterator over an opened jsonl (.zst already decompressed to binary);
+        ## subclasses may wrap it (reranker: zip a row-aligned teacher-score sidecar)
+        return fin
+
     def process_file(self, input_file_path, output_prefix):
         ## "_packed" marks a multi-column packed dataset (NOT sequence packing)
         output_prefix = output_prefix + self.PACKED_SUFFIX
@@ -242,7 +247,7 @@ class BasePartition(object):
             if input_file_path.endswith('.zst'):
                 decompressor = zstd.ZstdDecompressor()
                 fin = io.BufferedReader(decompressor.stream_reader(fin))
-            row_iter = fin
+            row_iter = self._jsonl_row_iter(fin, input_file_path)
 
         pool = multiprocessing.Pool(self.workers, initializer=encoder.initializer)
         ## imap_unordered can be up to 1.6x faster than imap
