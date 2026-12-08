@@ -14,6 +14,10 @@ logit(no)(相对监督只用分差); 等于 TEACHER_SCORE_MISSING(int32 最小�
 教师分。collator 原样吐 teacher_scores[ΣK_i](int64), loss 侧除回 1000 并把缺分的序列
 排除出教师对。
 
+--reranker-drop-groups(仅训练流, 缺省 none): all_negative = 标签全 0 的组不进训练采样池,
+all_pure = 标签全 0 / 全 1 的组都不进(只留混合组); 多流配比按过滤后的组数重算, valid / test
+不受影响; 没有 labels 流的流不变(旧格式首行 = 正, 按定义没有全负组)。
+
 数据来源两种(对齐 megatron 的 blend vs blend_per_split, 互斥), 均支持多流 blend
 (组级配比: 权重省略时按各流组数, 即磁盘 document 数):
 - Mode A: --data-path 单/多前缀 + --split 比例切分(每流独立按同分数切三段后,
@@ -271,6 +275,43 @@ def _load_reranker_stream(prefix: str, name: str, require_teacher: bool = False)
     return ids_ds, total_groups, labels_ds, teacher_ds
 
 
+def _train_pool(ids_ds, labels_ds, mode):
+    """--reranker-drop-groups 的训练采样池: 返回 (pool, note)。
+
+    pool 是进池的局部组号(升序 numpy 数组) —— none = 全部组(与不带本开关时逐位相同);
+    all_negative = 去掉标签全 0 的组; all_pure = 再去掉标签全 1 的组(只留混合组)。
+    note 是给日志的一行说明。没有 labels 流的流(旧格式, 首行 = 正, 按定义没有全负组)不变。
+    只读 labels 流(条数与组边界已由 _load_reranker_stream 校验), 不动随机数状态。
+    """
+    doc_indices = np.asarray(ids_ds.index.document_indices, dtype=np.int64)
+    total_groups = len(doc_indices) - 1
+    if mode == 'none':
+        return np.arange(total_groups), ''
+    if labels_ds is None:
+        return (np.arange(total_groups),
+                f'--reranker-drop-groups {mode}: no labels stream (legacy first-row-positive '
+                f'data has no all-negative groups), unchanged')
+    label_vals = np.fromfile(indexed_dataset.get_bin_path(labels_ds.path_prefix),
+                             dtype=labels_ds.index.dtype).astype(np.int64)
+    sizes = np.diff(doc_indices)
+    n_pos = np.add.reduceat(label_vals, doc_indices[:-1])
+    drop = n_pos == 0
+    if mode == 'all_pure':
+        drop |= n_pos == sizes
+    pool = np.flatnonzero(~drop)
+    what = 'all-negative / all-positive' if mode == 'all_pure' else 'all-negative'
+    return pool, (f'--reranker-drop-groups {mode}: keeps {len(pool)} of {total_groups} groups '
+                  f'(drops {total_groups - len(pool)} {what})')
+
+
+def _check_train_split(train_ds, drop):
+    """训练 split 为空时报错(其它 split 为空由 loader 层跳过); 只有过滤可能把训练池清空。"""
+    if train_ds is None and drop != 'none':
+        raise ValueError(
+            f'--reranker-drop-groups {drop} leaves no training group; use none, check the '
+            f'train data, or note that streams without a labels stream are never filtered')
+
+
 def _parse_blend(paths, name):
     """解析 --data-path(Mode A, name='data')或 --{name}-data-path(Mode B)的多流 blend。
 
@@ -407,7 +448,8 @@ def build_reranker_dataset(data_prefix, splits_string, seq_length, train_valid_t
       split(等价 mcore blend_per_split 的直通), --split 不参与(传了报错),
       缺省的 split 返回 None 由 loader 层跳过该 phase。
     各 split 的组索引均按 train_valid_test_num_samples 需求量做 epoch 重复补满;
-    多流配比口径是组数(权重省略时)或用户权重(组抽样概率)。
+    多流配比口径是组数(权重省略时)或用户权重(组抽样概率)。--reranker-drop-groups 只
+    作用于训练流(两种数据来源都支持): 见 _train_pool。
     """
     args = get_args()
     # --eval-on-start 会在训练前额外消耗一个 eval pass 的 valid 样本
@@ -415,6 +457,7 @@ def build_reranker_dataset(data_prefix, splits_string, seq_length, train_valid_t
     if getattr(args, 'eval_on_start', False):
         train_valid_test_num_samples = list(train_valid_test_num_samples)
         train_valid_test_num_samples[1] += args.eval_iters * args.global_batch_size
+    drop = getattr(args, 'reranker_drop_groups', 'none')
     per_split_paths = (getattr(args, 'train_data_path', None),
                        getattr(args, 'valid_data_path', None),
                        getattr(args, 'test_data_path', None))
@@ -447,16 +490,23 @@ def build_reranker_dataset(data_prefix, splits_string, seq_length, train_valid_t
             n_valid = int(total_groups * parts[1] / total)
             n_test = int(total_groups * parts[2] / total) if len(parts) == 3 else 0
             n_train = total_groups - n_valid - n_test  # 余数归 train
-            carve['train'].append(perm[:n_train])
+            train_ids = perm[:n_train]
+            pool, note = _train_pool(ids_ds, labels_ds, drop)
+            if drop != 'none':   # 只过滤训练切分片, valid / test 不受影响; 不动随机数状态
+                train_ids = train_ids[np.isin(train_ids, pool)]
+            carve['train'].append(train_ids)
             carve['valid'].append(perm[n_train:n_train + n_valid])
             carve['test'].append(perm[n_train + n_valid:])
             rngs.append(rng)
+            kept = f' ({len(train_ids)} kept: {note})' if drop != 'none' else ''
             print_rank_0(f' > reranker split (stream {i}, {total_groups} groups): '
-                         f'train={n_train}, valid={n_valid}, test={n_test}')
-        return tuple(
+                         f'train={n_train}{kept}, valid={n_valid}, test={n_test}')
+        splits = tuple(
             _build_split(streams, carve[name], train_valid_test_num_samples[i], name,
                          seed, weights, rngs=rngs)
             for i, name in enumerate(('train', 'valid', 'test')))
+        _check_train_split(splits[0], drop)
+        return splits
 
     # Mode B: 每条 per-split 流整体属于对应 split; train 首 epoch 洗牌(盘上是
     # 原始顺序, 对齐 Mode A 的 perm), 之后逐 epoch 重洗牌; valid/test 原序重复
@@ -470,8 +520,15 @@ def build_reranker_dataset(data_prefix, splits_string, seq_length, train_valid_t
         streams = [_load_reranker_stream(prefix, name, require_teacher=(name == 'train'))
                    for prefix in prefixes]
         local = [np.arange(total_groups) for _, total_groups, _, _ in streams]
+        if name == 'train' and drop != 'none':
+            local = []
+            for prefix, (ids_ds, _, labels_ds, _) in zip(prefixes, streams):
+                pool, note = _train_pool(ids_ds, labels_ds, drop)
+                print_rank_0(f' > reranker train stream {prefix}: {note}')
+                local.append(pool)
         splits.append(_build_split(streams, local, num_samples, name, seed, weights,
                                    pre_shuffle=(name == 'train')))
+    _check_train_split(splits[0], drop)
     return tuple(splits)
 
 

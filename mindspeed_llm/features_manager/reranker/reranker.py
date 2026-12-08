@@ -114,6 +114,19 @@ class RerankerFeature(MindSpeedFeature):
                            help='Score token treated as the negative label. Must match '
                                 'preprocess_data_reranker.py --negative-token. Env '
                                 'GENERATIVE_RERANKER_NEGATIVE_TOKEN overrides (ms-swift compat).')
+        group.add_argument('--reranker-drop-groups', type=str, default='none',
+                           choices=['none', 'all_negative', 'all_pure'],
+                           help='Train-time group filter. none (default): every group of '
+                                'the train streams is sampled. all_negative: groups whose '
+                                'labels are all 0 stay out of the training pool (under a '
+                                'pointwise loss they only push every score down; under '
+                                'listwise they contribute no loss). all_pure: all-negative '
+                                'and all-positive groups stay out (only mixed groups are '
+                                'trained on). Train streams only - valid / test are unchanged '
+                                '- and the multi-stream proportions follow the kept group '
+                                'counts, so fewer optimizer steps per epoch. Streams without '
+                                'a labels stream are never filtered (legacy first-row-'
+                                'positive data has no all-negative groups).')
         group.add_argument('--eval-on-start', action='store_true', default=False,
                            help='Evaluate on the validation set once before training '
                                 'starts (= ms-swift --eval_on_start true); useful as the '
