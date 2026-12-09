@@ -10,8 +10,10 @@
   - 逐条项的形式由 --reranker-pointwise-form 选(见 loss_func): yes_no(默认)= score 上的 BCE;
     full_vocab = 答案词元上的全词表交叉熵(普通 SFT loss), 此时模型只对每行最后一个有效
     位置输出全词表 logits 的本 TP rank 词表分片 [b, V/tp];
-  - 逐组 softmax cross-entropy, 目标类别 = 0(正样本位置), 对组取平均
-    (ms-swift ListwiseRerankerLoss 的逐组循环在此精确移植); 带 labels 流的数据
+  - 列表式损失的形式由 --reranker-listwise-form 选: ms_swift(默认)= ms-swift
+    ListwiseRerankerLoss 的精确移植(在每个正例处拆组, 每个子组一次 softmax CE,
+    目标类别 = 子组 0 号 = 该正例, < 2 行的子组跳过, 组内平均); multi_positive =
+    -log(正例位置的 softmax 概率之和)(单正例时与 ms_swift 相同); 带 labels 流的数据
     另有 pointwise(逐条 BCE, 严格基线) / pointwise_batchhard(逐条 + batch-hard 铰链) /
     pointwise_softplus(逐条 + softplus 对照)三种损失, 见 loss_func;
   - 逐条类损失另可加教师相对监督项(--reranker-teacher-weight > 0, 需预处理的 teacher_scores
@@ -69,6 +71,11 @@ from mindspeed_llm.tasks.posttrain.gen_reranker.gen_reranker_dataset import (
 def pointwise_form(args) -> str:
     """逐条项的形式(--reranker-pointwise-form: yes_no / full_vocab; 旧 args 没有这个键时按 yes_no)。"""
     return getattr(args, 'reranker_pointwise_form', 'yes_no')
+
+
+def listwise_form(args) -> str:
+    """列表式损失的形式(--reranker-listwise-form: ms_swift / multi_positive; 旧 args 没有这个键时按 ms_swift)。"""
+    return getattr(args, 'reranker_listwise_form', 'ms_swift')
 
 
 class RerankerTrainer(BaseTrainer):
@@ -178,7 +185,11 @@ class RerankerTrainer(BaseTrainer):
         逐序列标签: 有 labels 流时按流(1 正 / 0 负, 组内可多正例、可全正 / 全负);
         旧格式数据(无 labels 流)按"每组首行 = 正"。组内既有正例又有负例的组叫混合组。
         每组 g 的损失(对 micro-batch 内各组取平均, megatron 再对 micro-batch 取平均):
-          listwise:           -log sum_{p in P_g} softmax(s_g / T)_p  (单正例时 = 组内 CE, 目标 0)
+          listwise(ms_swift):  在每个正例处拆组(子组 = [p_i, p_{i+1}), 最后一个正例到组尾;
+                              < 2 行的子组跳过), 每个子组一次 softmax CE(目标 = 子组 0 号 =
+                              该正例), 组内对子组平均 —— ms-swift 原样(正例在前时只有最后
+                              一个正例带全部负例)
+          listwise(multi_positive): -log sum_{p in P_g} softmax(s_g / T)_p  (单正例时 = ms_swift)
           pointwise:          mean_i BCE(s_i, y_i)
           pointwise_batchhard: w_pw * mean_i BCE(s_i, y_i) + w_rank * [m + max_n s_n - min_p s_p]_+ (混合组)
           pointwise_softplus:  w_pw * mean_i BCE(s_i, y_i) + w_rank * mean_{p,n} softplus(m - (s_p - s_n)) (混合组)
@@ -218,6 +229,7 @@ class RerankerTrainer(BaseTrainer):
         temperature = args.reranker_temperature
         loss_type = args.reranker_loss_type
         full_vocab = pointwise_form(args) == 'full_vocab'
+        lform = listwise_form(args)
 
         if full_vocab:
             # output_tensor: [b, V/tp] 每行最后有效位置的全词表 logits(本 TP rank 的词表分片);
@@ -357,9 +369,26 @@ class RerankerTrainer(BaseTrainer):
             s_p = s_g[pos]
             s_n = s_g[neg]
             if loss_type == 'listwise':
-                # 多正例推广: -log(正例位置的 softmax 概率之和); 单正例时 = 组内 CE(目标 0)
-                log_probs = F.log_softmax(s_g / temperature, dim=0)
-                rank_terms.append(-torch.logsumexp(log_probs[pos], dim=0))
+                if lform == 'ms_swift':
+                    # ms-swift ListwiseRerankerLoss 的精确移植(89215ec0 的公式): 在每个正例处
+                    # 拆组, 子组 = [该正例, 下一个正例), 最后一个正例到组尾; 长度 < 2 的子组跳过
+                    # (ms-swift 的 min group size 默认 2), 每个子组一次 softmax CE(目标 = 子组
+                    # 0 号 = 该正例), 组内对子组平均。正例在前时前面的正例都是 1 行子组、被跳过,
+                    # 最后一个正例对后面的全部负例算 CE; 混合组恒有 >= 1 个 >= 2 行的子组。
+                    sub = []
+                    for jj, p0 in enumerate(pos):
+                        end = pos[jj + 1] if jj + 1 < len(pos) else k
+                        if end - p0 < 2:
+                            continue
+                        sub.append(F.cross_entropy((s_g[p0:end] / temperature).unsqueeze(0),
+                                                   torch.zeros(1, dtype=torch.long, device=s_g.device)))
+                    if not sub:
+                        raise ValueError('internal: mixed group produced no ms_swift listwise subgroup')
+                    rank_terms.append(torch.stack(sub).mean())
+                else:
+                    # 多正例推广(b5250a28): -log(正例位置的 softmax 概率之和); 单正例时 = 组内 CE(目标 0)
+                    log_probs = F.log_softmax(s_g / temperature, dim=0)
+                    rank_terms.append(-torch.logsumexp(log_probs[pos], dim=0))
             elif loss_type == 'pointwise':
                 pass
             elif loss_type == 'pointwise_batchhard':

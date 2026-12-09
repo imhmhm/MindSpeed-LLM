@@ -41,6 +41,9 @@ class RerankerFeature(MindSpeedFeature):
             raise ValueError('--reranker-pointwise-form full_vocab needs a pointwise loss type '
                              '(pointwise / pointwise_batchhard / pointwise_softplus); the listwise '
                              'loss has no per-sequence term')
+        if args.reranker_listwise_form == 'multi_positive' and args.reranker_loss_type != 'listwise':
+            raise ValueError('--reranker-listwise-form multi_positive needs --reranker-loss-type '
+                             'listwise')
 
     def register_args(self, parser: ArgumentParser):
         group = parser.add_argument_group(title=self.feature_name)
@@ -64,6 +67,21 @@ class RerankerFeature(MindSpeedFeature):
                                 '--emit-labels); legacy 1-pos data is read as first row = '
                                 'positive. Pure (all-pos / all-neg) groups contribute the '
                                 'pointwise term only.')
+        group.add_argument('--reranker-listwise-form', type=str, default='ms_swift',
+                           choices=['ms_swift', 'multi_positive'],
+                           help='Form of the listwise loss. ms_swift (default): exact port of '
+                                'ms-swift ListwiseRerankerLoss - the group is split at every '
+                                'positive, each subgroup [this positive, next positive) (the '
+                                'last positive runs to the group end) gets one softmax '
+                                'cross-entropy with target = that positive (subgroup row 0), '
+                                'subgroups shorter than 2 rows are skipped (ms-swift '
+                                'LISTWISE_RERANKER_MIN_GROUP_SIZE = 2), averaged within the '
+                                'group. With positives placed first only the last positive '
+                                'carries the negatives. multi_positive: -log(sum of the softmax '
+                                'probabilities of the positive positions), identical to ms_swift '
+                                'on single-positive groups - the form the already-run listwise '
+                                'jobs (commit b5250a28) used; select it explicitly to reproduce '
+                                'them. Listwise loss type only.')
         group.add_argument('--reranker-pointwise-form', type=str, default='yes_no',
                            choices=['yes_no', 'full_vocab'],
                            help='Form of the per-sequence term of the pointwise loss types. '
