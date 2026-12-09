@@ -37,6 +37,10 @@ class RerankerFeature(MindSpeedFeature):
         if args.reranker_teacher_weight > 0 and args.reranker_loss_type == 'listwise':
             raise ValueError('--reranker-teacher-weight needs a pointwise loss type '
                              '(pointwise / pointwise_batchhard / pointwise_softplus)')
+        if args.reranker_pointwise_form == 'full_vocab' and args.reranker_loss_type == 'listwise':
+            raise ValueError('--reranker-pointwise-form full_vocab needs a pointwise loss type '
+                             '(pointwise / pointwise_batchhard / pointwise_softplus); the listwise '
+                             'loss has no per-sequence term')
 
     def register_args(self, parser: ArgumentParser):
         group = parser.add_argument_group(title=self.feature_name)
@@ -60,6 +64,23 @@ class RerankerFeature(MindSpeedFeature):
                                 '--emit-labels); legacy 1-pos data is read as first row = '
                                 'positive. Pure (all-pos / all-neg) groups contribute the '
                                 'pointwise term only.')
+        group.add_argument('--reranker-pointwise-form', type=str, default='yes_no',
+                           choices=['yes_no', 'full_vocab'],
+                           help='Form of the per-sequence term of the pointwise loss types. '
+                                'yes_no (default): BCE on the raw score logit(yes) - logit(no) '
+                                '= two-way softmax over {yes, no} only (= ms-swift '
+                                'pointwise_reranker). full_vocab: full-vocabulary token '
+                                'cross-entropy at the last valid position with target token '
+                                'yes / no, i.e. the ordinary SFT loss on the answer token (the '
+                                'form stated in the Qwen3-Embedding and Yuanbao-Reranker '
+                                'reports). Row-wise L_full = L_yes_no - log c with '
+                                'c = p(yes) + p(no) <= 1 under the full softmax; on the '
+                                '(z_yes, z_no) coordinates grad_full = c * grad_yes_no + '
+                                '(c - 1) on the target coordinate, plus p_j pushing every '
+                                'other token down (identical losses when c = 1). Scores, the '
+                                'metric term, the teacher term and the reported metrics are '
+                                'unchanged; adds the monitoring metrics reranker two way loss '
+                                'and reranker yesno mass. Pointwise loss types only.')
         group.add_argument('--reranker-pointwise-weight', type=float, default=1.0,
                            help='lambda_pw: weight of the per-sequence BCE term in '
                                 'pointwise_batchhard / pointwise_softplus.')

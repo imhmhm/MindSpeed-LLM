@@ -21,6 +21,13 @@ CP 组 all_reduce 还原(见 loss_func)。
 
 checkpoint 兼容: 无新参数, sharded_state_dict 沿用 GPTModel 原生实现,
 存/读与普通 SFT ckpt 完全一致(全 vocab output_layer 照常保存)。
+
+全词表形态(--reranker-pointwise-form full_vocab: 逐条项 = 答案词元上的全词表交叉熵):
+forward 多收一个 last_pos_mask [b, s], 只取每条序列最后一个有效位置的 hidden, 用完整的
+output_layer 权重(本 TP rank 的词表分片)算全词表 logits [b, V/tp] 并直接返回, loss 在
+trainer 侧用 vocab_parallel_cross_entropy 算。yes / no 分数取自同一份 logits 的两列
+(yes_no_from_vocab_shard), 与默认形态的分数同定义。CP>1 时每行的最后一个有效位置只落在
+持它的 CP rank 上, 掩码求和后对 CP 组 all_reduce 还原。
 """
 import os
 from typing import Literal, Optional
@@ -64,6 +71,28 @@ def resolve_reranker_token_ids():
         print(f'[reranker] positive_token={positive_token}(id={positive_id}), '
               f'negative_token={negative_token}(id={negative_id})', flush=True)
     return positive_id, negative_id
+
+
+def yes_no_from_vocab_shard(shard_logits: Tensor) -> Tensor:
+    """全词表 logits 的本 TP rank 词表分片 [b, V/tp] -> yes/no logits [b, 2]。
+
+    yes / no 两个词元各归属一个 TP rank: 每个 rank 只取自己词表段里的那一列(没有则补 0),
+    再对 TP 组 all_reduce(sum)。返回值由 stack 生成, 不与传入的 logits 共享存储。
+    """
+    positive_id, negative_id = resolve_reranker_token_ids()
+    vocab_shard = shard_logits.shape[1]
+    tp_rank = mpu.get_tensor_model_parallel_rank()
+    cols = []
+    for token_id in (positive_id, negative_id):
+        local_idx = token_id - tp_rank * vocab_shard
+        if 0 <= local_idx < vocab_shard:
+            cols.append(shard_logits[:, local_idx])
+        else:
+            cols.append(shard_logits.new_zeros(shard_logits.shape[0]))
+    token_logits = torch.stack(cols, dim=1)  # [b, 2]
+    if mpu.get_tensor_model_parallel_world_size() > 1:
+        torch.distributed.all_reduce(token_logits, group=mpu.get_tensor_model_parallel_group())
+    return token_logits
 
 
 class GPTRerankerModel(GPTModel):
@@ -131,6 +160,24 @@ class GPTRerankerModel(GPTModel):
             torch.distributed.all_reduce(logits, group=mpu.get_tensor_model_parallel_group())
         return logits
 
+    def _full_vocab_head(self, hidden_states: Tensor, last_pos_mask: Tensor) -> Tensor:
+        """hidden_states [s, b, h] + last_pos_mask [b, s] -> 每行最后一个有效位置的全词表
+        logits 的本 TP rank 词表分片 [b, V/tp]。"""
+        if mpu.get_context_parallel_world_size() == 1:
+            # 每行最后一个有效位置(掩码里唯一的 1)
+            last_index = last_pos_mask.long().argmax(dim=1)                    # [b]
+            rows = torch.arange(hidden_states.shape[1], device=hidden_states.device)
+            hidden_last = hidden_states[last_index, rows]                      # [b, h]
+        else:
+            # CP: 每行的最后一个有效位置只落在持它的 CP rank 上, 掩码求和后对 CP 组 all_reduce
+            # 还原(与 trainer loss_func 对 yes/no logits 的处理相同)
+            hidden_last = (last_pos_mask.to(hidden_states.dtype).transpose(0, 1).unsqueeze(-1)
+                           * hidden_states).sum(dim=0)                        # [b, h]
+            torch.distributed.all_reduce(hidden_last, group=mpu.get_context_parallel_group())
+        # 与 _reranker_head 同一份权重(本 TP rank 的 output 局部权重 [vocab_shard, h])
+        weight = self.shared_embedding_or_output_weight()
+        return F.linear(hidden_last, weight.to(hidden_last.dtype))             # [b, V/tp]
+
     def forward(
         self,
         input_ids: Tensor,
@@ -138,6 +185,7 @@ class GPTRerankerModel(GPTModel):
         attention_mask: Tensor,
         decoder_input: Tensor = None,
         inference_params=None,
+        last_pos_mask: Optional[Tensor] = None,
         **kwargs,
     ):
         # 与 orm_model 相同: 关掉 post_process 跑原生 GPT forward, 拿最终 hidden
@@ -155,6 +203,9 @@ class GPTRerankerModel(GPTModel):
                 # sp_world_size x [s/sp, b, h] -> [s, b, h]
                 hidden_states = gather_from_sequence_parallel_region(
                     hidden_states, tensor_parallel_output_grad=False)
+            if last_pos_mask is not None:
+                # 全词表形态: [b, V/tp](每行最后一个有效位置), loss 在 trainer 侧算
+                return self._full_vocab_head(hidden_states, last_pos_mask)
             # [s, b, 2] -> [b, s, 2]
             return self._reranker_head(hidden_states).transpose(0, 1).contiguous()
         return hidden_states

@@ -7,6 +7,9 @@
     带逐序列 labels(组内可多正例 / 全正 / 全负, 正例在前), 同一 collator 多吐 labels[ΣK_i];
   - 模型(GPTRerankerModel)对每条序列每个位置输出 yes/no 两个 logit;
   - loss 只取每条序列最后一个有效位置: score = logit(yes) - logit(no);
+  - 逐条项的形式由 --reranker-pointwise-form 选(见 loss_func): yes_no(默认)= score 上的 BCE;
+    full_vocab = 答案词元上的全词表交叉熵(普通 SFT loss), 此时模型只对每行最后一个有效
+    位置输出全词表 logits 的本 TP rank 词表分片 [b, V/tp];
   - 逐组 softmax cross-entropy, 目标类别 = 0(正样本位置), 对组取平均
     (ms-swift ListwiseRerankerLoss 的逐组循环在此精确移植); 带 labels 流的数据
     另有 pointwise(逐条 BCE, 严格基线) / pointwise_batchhard(逐条 + batch-hard 铰链) /
@@ -35,6 +38,7 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core import mpu, tensor_parallel
+from megatron.core.tensor_parallel import vocab_parallel_cross_entropy
 from megatron.training import get_args, print_rank_0, get_timers
 from megatron.training.utils import (
     get_batch_on_this_cp_rank,
@@ -51,11 +55,20 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 
 from mindspeed_llm.training.utils import get_tune_attention_mask
 from mindspeed_llm.tasks.posttrain.base import BaseTrainer
-from mindspeed_llm.tasks.posttrain.gen_reranker.gen_reranker_model import GPTRerankerModel
+from mindspeed_llm.tasks.posttrain.gen_reranker.gen_reranker_model import (
+    GPTRerankerModel,
+    resolve_reranker_token_ids,
+    yes_no_from_vocab_shard,
+)
 from mindspeed_llm.tasks.posttrain.gen_reranker.gen_reranker_dataset import (
     TEACHER_SCORE_MISSING,
     TEACHER_SCORE_SCALE,
 )
+
+
+def pointwise_form(args) -> str:
+    """逐条项的形式(--reranker-pointwise-form: yes_no / full_vocab; 旧 args 没有这个键时按 yes_no)。"""
+    return getattr(args, 'reranker_pointwise_form', 'yes_no')
 
 
 class RerankerTrainer(BaseTrainer):
@@ -171,6 +184,19 @@ class RerankerTrainer(BaseTrainer):
           pointwise_softplus:  w_pw * mean_i BCE(s_i, y_i) + w_rank * mean_{p,n} softplus(m - (s_p - s_n)) (混合组)
         度量项只在混合组上算, 纯组(全正 / 全负)只贡献逐条项(即在全部组的平均里占 0)。
 
+        逐条项的形式(--reranker-pointwise-form): yes_no(默认)= 对数几率差 s 上的 BCE = yes / no
+        两类 softmax 交叉熵(ms-swift pointwise_reranker); full_vocab = 每行最后一个有效位置的
+        全词表词元交叉熵, 目标词元 yes(标签 1)/ no(标签 0), 即答案词元上的普通 SFT loss
+        (Qwen3-Embedding / Yuanbao-Reranker 报告里写的形态)。记 q = 两类 softmax 的概率、
+        p = 全词表 softmax 的概率, c = p(yes) + p(no) <= 1, 则 p = c·q, 逐行
+        L_full = L_yes_no − log c; 对 (z_yes, z_no) 的梯度 v_full = c·v_yes_no + (c − 1)·e_目标,
+        另把其他词元的 logit 各压 p_j: c = 1 时两者完全相同; c < 1 时 yes_no 在目标词元坐标上的
+        梯度只有 full_vocab 的 1/c, full_vocab 把 1 − c 的概率质量从其他词元拉回来。
+        full_vocab 下模型输出改为每行最后一个有效位置的全词表 logits 的本 TP rank 词表分片
+        [b, V/tp](见 gen_reranker_model), yes / no 分数取自同一份 logits 的两列;
+        度量项 / 教师项 / 指标的定义不变, 另报 reranker two way loss(同批数据按 yes_no 形态
+        会得到的逐条项)/ reranker yesno mass(逐行 c 的均值)。
+
         教师项(Yuanbao-Reranker 的相对监督, 逐条类损失可用): 全正 / 全负组里 yes/no 标签
         给不出组内先后次序, 改用教师分差。学生分 s 与教师分 t 都是未归一的 logit(yes) −
         logit(no)(没有 sigmoid / softmax / 温度; 盘上的教师分是 round(1000 · t), 读出后
@@ -191,12 +217,23 @@ class RerankerTrainer(BaseTrainer):
         args = get_args()
         temperature = args.reranker_temperature
         loss_type = args.reranker_loss_type
+        full_vocab = pointwise_form(args) == 'full_vocab'
 
-        # [b, s, 2] -> 每行最后有效位置的 yes/no logit: [b, 2]
-        # CP>1 时 last_pos_mask 只在持有该位置的 rank 上为 1, all_reduce(sum) 还原全局值
-        token_logits = (last_pos_mask.unsqueeze(-1).float() * output_tensor.float()).sum(dim=1)
-        if args.context_parallel_size > 1:
-            torch.distributed.all_reduce(token_logits, group=mpu.get_context_parallel_group())
+        if full_vocab:
+            # output_tensor: [b, V/tp] 每行最后有效位置的全词表 logits(本 TP rank 的词表分片);
+            # yes / no 两列 -> [b, 2](TP 下对 TP 组 all_reduce 求和), 与默认形态的分数同定义
+            if output_tensor.dim() != 2 or output_tensor.shape[0] != last_pos_mask.shape[0]:
+                raise ValueError(
+                    f'--reranker-pointwise-form full_vocab expects the output [rows, vocab_shard] '
+                    f'({last_pos_mask.shape[0]}, V/tp), got {tuple(output_tensor.shape)}')
+            token_logits = yes_no_from_vocab_shard(output_tensor).float()
+        else:
+            # [b, s, 2] -> 每行最后有效位置的 yes/no logit: [b, 2]
+            # CP>1 时 last_pos_mask 只在持有该位置的 rank 上为 1, all_reduce(sum) 还原全局值
+            token_logits = (last_pos_mask.unsqueeze(-1).float() * output_tensor.float()).sum(dim=1)
+            if args.context_parallel_size > 1:
+                torch.distributed.all_reduce(token_logits,
+                                             group=mpu.get_context_parallel_group())
 
         scores = token_logits[:, 0] - token_logits[:, 1]  # logit(yes) - logit(no), [b]
         if int(group_sizes.sum()) != scores.shape[0]:
@@ -215,6 +252,18 @@ class RerankerTrainer(BaseTrainer):
                 raise ValueError(f'labels {tuple(labels.shape)} != batch rows {tuple(scores.shape)}')
             if int((labels != 0).sum() + (labels != 1).sum()) != labels.numel():
                 raise ValueError('per-sequence labels must be 0/1')
+
+        ce_full = None   # full_vocab: 每行的全词表词元交叉熵 [b]
+        if full_vocab:
+            positive_id, negative_id = resolve_reranker_token_ids()
+            target = torch.full(labels.shape, negative_id, dtype=torch.long, device=labels.device)
+            target[labels > 0.5] = positive_id
+            # 逐行 loss [b]。vocab_parallel_cross_entropy 内部先 .float() 再就地改写传给它的 logits
+            # (与 GPTModel 原生 loss 的用法相同): bf16 输入会被拷贝, 已是 fp32 的输入(模型输出被
+            # Float16Module 转过, 或 fp32 训练)就被改写本身, 所以 fp32 时先 clone 一份。
+            shard = output_tensor.unsqueeze(0)
+            ce_full = vocab_parallel_cross_entropy(shard if shard.dtype != torch.float32 else shard.clone(),
+                                                   target.unsqueeze(0)).squeeze(0)
 
         sizes = [int(k) for k in group_sizes.tolist()]
         labels_l = [float(v) for v in labels.tolist()]
@@ -265,7 +314,11 @@ class RerankerTrainer(BaseTrainer):
             neg = [i for i in range(k) if labels_l[r0 + i] == 0.0]
             start += k
             if loss_type != 'listwise':
-                pw_terms.append(F.binary_cross_entropy_with_logits(s_g, y_g))
+                if full_vocab:
+                    # 全词表词元交叉熵: 组内逐行均值(与 yes_no 形态同样的组等权)
+                    pw_terms.append(ce_full[r0:r0 + k].mean())
+                else:
+                    pw_terms.append(F.binary_cross_entropy_with_logits(s_g, y_g))
                 with torch.no_grad():
                     binary_hits += float(((s_g > 0) == (y_g > 0.5)).sum())
                     binary_count += float(k)
@@ -375,6 +428,20 @@ class RerankerTrainer(BaseTrainer):
             metrics['reranker pointwise loss'] = pw_avg
             metrics['reranker rank loss'] = rank_avg
             metrics['reranker rank active'] = (cnt_stat[0], acc_stat[1])
+        if full_vocab:
+            # 监控项(full_vocab): reranker two way loss = 同批数据按 yes_no 形态会得到的逐条项
+            # (组等权); reranker yesno mass = 逐行 c = p(yes) + p(no) 的均值(二元组 = 逐行求和
+            # 后相除)。逐行恒有 c = exp(L_yes_no − L_full), 所以这两个量与 reranker loss 可以
+            # 逐步对账: full_vocab 的逐条项均值 >= two way loss。
+            with torch.no_grad():
+                two_rows = F.binary_cross_entropy_with_logits(scores, labels, reduction='none')
+                mass_rows = torch.exp(two_rows - ce_full.detach())
+            starts = (torch.cumsum(group_sizes, 0) - group_sizes).tolist()
+            two_mean = torch.stack([two_rows[s_:s_ + k].mean() for s_, k in zip(starts, sizes)]).mean()
+            mass_stat = torch.stack([mass_rows.sum(), torch.full_like(mass_rows.sum(), scores.shape[0])])
+            torch.distributed.all_reduce(mass_stat, group=mpu.get_data_parallel_group())
+            metrics['reranker two way loss'] = average_losses_across_data_parallel_group([two_mean])[0]
+            metrics['reranker yesno mass'] = (mass_stat[0], mass_stat[1])
         if loss_type != 'listwise' and t_on_batch:
             # 监控项: 教师项 / 教师对里铰链仍激活的比例 / 每组教师对数(读流核对项)
             metrics['reranker teacher loss'] = average_losses_across_data_parallel_group(
@@ -392,7 +459,11 @@ class RerankerTrainer(BaseTrainer):
             self.get_batch(data_iterator)
         timers('batch-generator').stop()
 
-        output_tensor = model(tokens, None, attention_mask)
+        if pointwise_form(args) == 'full_vocab':
+            # 全词表形态: 模型只对每行最后一个有效位置算全词表 logits, 用 last_pos_mask 选位置
+            output_tensor = model(tokens, None, attention_mask, last_pos_mask=last_pos_mask)
+        else:
+            output_tensor = model(tokens, None, attention_mask)
 
         return output_tensor, partial(self.loss_func, last_pos_mask, group_sizes, row_labels,
                                       teacher_scores)
