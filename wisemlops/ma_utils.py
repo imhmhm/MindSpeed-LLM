@@ -150,6 +150,15 @@ class BarrierContextManager:
             self.rerank_node_910c()
             
     def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            ## pre-task failed on this node: post no flag and skip the wait loop, so
+            ## the real exception surfaces instead of being masked by an endless
+            ## "Not ready" loop. Healthy nodes will then wait for a flag that never
+            ## comes -- stop the job from the platform when that happens.
+            print(f"**** pre-task failed on node {self.node_rank:03d}; "
+                  f"skip posting barrier flag and skip waiting. "
+                  f"The traceback below is the real cause.", flush=True)
+            return
         if self.flag_node:
             timestamp = datetime.now().strftime("%y%m%d_%H%M%S")
             mox.file.make_dirs(os.path.join(self.flag_node, timestamp))
