@@ -424,11 +424,12 @@ class RerankerTrainer(BaseTrainer):
                 teacher_hits = float((hinge > 0).sum())
         if loss_type == 'listwise':
             # 列表式只作用混合组(纯组给不出组内 softmax 目标), 纯组的梯度来自教师项 ——
-            # scope pure_groups 恰好只覆盖纯组; 两项都空的 micro-batch 才是真空转
-            # (micro-batch = 1 组时纯组批很常见, 不再报错)
-            if not rank_terms and not pair_hi:
+            # scope pure_groups 恰好只覆盖纯组。教师项开着时全纯且无可用教师对的 micro-batch
+            # 是合法空转(组内全部 |δ| <= eps, loss = 0、零梯度, 教师对数指标里可见), 不报错;
+            # 只有没开教师的真空转才是配置错误。评测态(no_grad)同样不报。
+            if not rank_terms and not pair_hi and not t_on_batch and torch.is_grad_enabled():
                 raise ValueError('listwise loss needs at least one mixed group per micro-batch '
-                                 '(or an active teacher term on the pure groups)')
+                                 '(or the teacher term on the pure groups)')
             loss = (torch.stack(rank_terms).mean() if rank_terms else zero) \
                 + w_teacher * teacher_mean
         else:
