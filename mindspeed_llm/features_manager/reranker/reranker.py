@@ -34,9 +34,6 @@ class RerankerFeature(MindSpeedFeature):
         if args.reranker_teacher_margin_cap <= 0 or args.reranker_teacher_eps < 0:
             raise ValueError('--reranker-teacher-margin-cap must be > 0 and '
                              '--reranker-teacher-eps must be >= 0')
-        if args.reranker_teacher_weight > 0 and args.reranker_loss_type == 'listwise':
-            raise ValueError('--reranker-teacher-weight needs a pointwise loss type '
-                             '(pointwise / pointwise_batchhard / pointwise_softplus)')
         if args.reranker_pointwise_form == 'full_vocab' and args.reranker_loss_type == 'listwise':
             raise ValueError('--reranker-pointwise-form full_vocab needs a pointwise loss type '
                              '(pointwise / pointwise_batchhard / pointwise_softplus); the listwise '
@@ -122,7 +119,10 @@ class RerankerFeature(MindSpeedFeature):
                                 '--emit-labels with positive_scores / negative_scores in '
                                 'the records or --teacher-scores-file); valid / test streams '
                                 'may lack it (teacher term = 0 there). 0 = off (default, '
-                                'works with any labels-stream data). Pointwise losses only.')
+                                'works with any labels-stream data). Available for every loss '
+                                'type; with listwise the pure (all-pos / all-neg) groups get '
+                                'no in-group softmax objective and the teacher term '
+                                '(pure_groups scope) is their only gradient source.')
         group.add_argument('--reranker-teacher-pairs', type=str, default='pure_groups',
                            choices=['pure_groups', 'all_groups', 'all_groups_plus_pos_neg',
                                     'pure', 'all'],

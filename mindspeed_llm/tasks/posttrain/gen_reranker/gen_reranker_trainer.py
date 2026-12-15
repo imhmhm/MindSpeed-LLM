@@ -16,9 +16,10 @@
     -log(正例位置的 softmax 概率之和)(单正例时与 ms_swift 相同); 带 labels 流的数据
     另有 pointwise(逐条 BCE, 严格基线) / pointwise_batchhard(逐条 + batch-hard 铰链) /
     pointwise_softplus(逐条 + softplus 对照)三种损失, 见 loss_func;
-  - 逐条类损失另可加教师相对监督项(--reranker-teacher-weight > 0, 需预处理的 teacher_scores
-    流): 全正 / 全负组里 yes/no 标签给不出组内先后, 用教师分差做同标签网页对的单边铰链
-    (Yuanbao-Reranker 的相对监督), 见 loss_func;
+  - 逐条类与列表式损失均可另加教师相对监督项(--reranker-teacher-weight > 0, 需预处理的
+    teacher_scores 流): 全正 / 全负组里 yes/no 标签给不出组内先后, 用教师分差做同标签网页对的
+    单边铰链(Yuanbao-Reranker 的相对监督), 见 loss_func; 列表式形态下纯组没有组内 softmax
+    目标, 教师项(pure_groups)是纯组的唯一梯度来源;
   - 指标: 组内 argmax 命中正样本的比例(两种 loss 同口径), 跨 DP + 跨 micro-batch
     的组等权全局平均(与 ms-swift RerankerMetrics 的 MRR/NDCG、Qwen3-Reranker
     部署形态同为排序口径, 无绝对阈值); pointwise 另报逐序列二分类 acc 作辅助
@@ -404,31 +405,36 @@ class RerankerTrainer(BaseTrainer):
                 hits += float(int(s_g.argmax().item()) in pos)
 
         zero = scores.sum() * 0.0
+        # 教师项(逐条类与列表式通用): 组内对均值 -> 组等权(没有教师对的组记 0, 仍计入组数)
+        teacher_mean = zero
+        if pair_hi:
+            dev = scores.device
+            hi_t = torch.tensor(pair_hi, dtype=torch.long, device=dev)
+            lo_t = torch.tensor(pair_lo, dtype=torch.long, device=dev)
+            m_t = torch.tensor(pair_m, dtype=scores.dtype, device=dev)
+            g_t = torch.tensor(pair_g, dtype=torch.long, device=dev)
+            hinge = F.relu(m_t - (scores[hi_t] - scores[lo_t]))             # [P]
+            g_sum = torch.zeros(len(sizes), dtype=scores.dtype, device=dev)
+            g_cnt = torch.zeros(len(sizes), dtype=scores.dtype, device=dev)
+            g_sum = g_sum.index_add(0, g_t, hinge)
+            g_cnt = g_cnt.index_add(0, g_t, torch.ones_like(hinge))
+            teacher_mean = (g_sum / g_cnt.clamp(min=1.0)).sum() / len(sizes)
+            n_teacher_pairs = len(pair_hi)
+            with torch.no_grad():
+                teacher_hits = float((hinge > 0).sum())
         if loss_type == 'listwise':
-            if not rank_terms:
-                raise ValueError('listwise loss needs at least one mixed group per micro-batch')
-            loss = torch.stack(rank_terms).mean()
+            # 列表式只作用混合组(纯组给不出组内 softmax 目标), 纯组的梯度来自教师项 ——
+            # scope pure_groups 恰好只覆盖纯组; 两项都空的 micro-batch 才是真空转
+            # (micro-batch = 1 组时纯组批很常见, 不再报错)
+            if not rank_terms and not pair_hi:
+                raise ValueError('listwise loss needs at least one mixed group per micro-batch '
+                                 '(or an active teacher term on the pure groups)')
+            loss = (torch.stack(rank_terms).mean() if rank_terms else zero) \
+                + w_teacher * teacher_mean
         else:
             # 逐条项: 组等权(每组先取组内均值); micro-batch = 1 组时与逐条等权完全一致
             pw_mean = torch.stack(pw_terms).mean() if pw_terms else zero
             rank_mean = torch.stack(rank_terms).mean() if rank_terms else zero
-            # 教师项: 组内对均值 -> 组等权(没有教师对的组记 0, 仍计入组数)
-            teacher_mean = zero
-            if pair_hi:
-                dev = scores.device
-                hi_t = torch.tensor(pair_hi, dtype=torch.long, device=dev)
-                lo_t = torch.tensor(pair_lo, dtype=torch.long, device=dev)
-                m_t = torch.tensor(pair_m, dtype=scores.dtype, device=dev)
-                g_t = torch.tensor(pair_g, dtype=torch.long, device=dev)
-                hinge = F.relu(m_t - (scores[hi_t] - scores[lo_t]))             # [P]
-                g_sum = torch.zeros(len(sizes), dtype=scores.dtype, device=dev)
-                g_cnt = torch.zeros(len(sizes), dtype=scores.dtype, device=dev)
-                g_sum = g_sum.index_add(0, g_t, hinge)
-                g_cnt = g_cnt.index_add(0, g_t, torch.ones_like(hinge))
-                teacher_mean = (g_sum / g_cnt.clamp(min=1.0)).sum() / len(sizes)
-                n_teacher_pairs = len(pair_hi)
-                with torch.no_grad():
-                    teacher_hits = float((hinge > 0).sum())
             loss = w_pw * pw_mean + w_rank * rank_mean + w_teacher * teacher_mean
 
         # acc 两种 loss 同口径: 组内 argmax 落在正例位置(组等权, 只数混合组) —— ms-swift
@@ -471,8 +477,9 @@ class RerankerTrainer(BaseTrainer):
             torch.distributed.all_reduce(mass_stat, group=mpu.get_data_parallel_group())
             metrics['reranker two way loss'] = average_losses_across_data_parallel_group([two_mean])[0]
             metrics['reranker yesno mass'] = (mass_stat[0], mass_stat[1])
-        if loss_type != 'listwise' and t_on_batch:
+        if t_on_batch:
             # 监控项: 教师项 / 教师对里铰链仍激活的比例 / 每组教师对数(读流核对项)
+            # (逐条类与列表式都报; reranker loss 在两种形态下都含教师项)
             metrics['reranker teacher loss'] = average_losses_across_data_parallel_group(
                 [teacher_mean])[0]
             metrics['reranker teacher active'] = (cnt_stat[1], cnt_stat[2])
