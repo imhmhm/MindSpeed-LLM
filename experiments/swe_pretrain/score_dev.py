@@ -17,13 +17,22 @@ from models import backbone
 
 
 @torch.inference_mode()
-def score_document(model, ids, categories, context, plan, device, bos=1, eos=2):
+def score_document(model, ids, categories, context, plan, device, bos=1, eos=2, closing_logodds=None):
     bits = 0.0
     count = 0
+    if closing_logodds is not None:
+        # The native Dev audit found exactly one 2011 ("}}") + LF + closing-control
+        # triplet per call. Its last byte belongs to the wrapper, spanning the arg boundary.
+        closers = np.flatnonzero(
+            (ids[:-2] == 2011) & (ids[1:-1] == 7) & (ids[2:] == 336) & (categories[:-2] == 5)
+        )
     # The AILab model reads BOS at each window, as in its training stream.
     for lo, hi, start, prepend in plan(len(ids), context - int(bos is not None), bos, int(ids[0])):
         start = max(start, lo + 1 - int(prepend))
-        targets = np.flatnonzero(np.isin(categories[start:hi], (6, 7))) + start
+        if closing_logodds is None:
+            targets = np.flatnonzero(np.isin(categories[start:hi], (6, 7))) + start
+        else:
+            targets = closers[(start <= closers) & (closers < hi)]
         if not len(targets):
             continue
         segment = ids[lo:hi].astype(np.int64)
@@ -39,6 +48,10 @@ def score_document(model, ids, categories, context, plan, device, bos=1, eos=2):
             ix = torch.from_numpy(ix).to(device)
             logits = F.linear(h[ix - 1], head).float()
             bits += F.cross_entropy(logits, inputs[ix], reduction="sum").item() / math.log(2.0)
+            if closing_logodds is not None:
+                chosen = logits[:, 2011].clone()
+                logits[:, 2011] = -torch.inf
+                closing_logodds.extend((chosen - torch.logsumexp(logits, dim=1)).cpu().tolist())
         count += len(targets)
     return bits, count
 
@@ -50,7 +63,12 @@ def main():
     p.add_argument("dev", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--context", type=int, default=32768)
+    p.add_argument(
+        "--closing", action="store_true", help="Score the native v1 JSON closing piece on Flash Dev."
+    )
     a = p.parse_args()
+    if a.closing and a.arm == "published":
+        p.error("The closing-piece signature belongs to the local AILab tokenizer")
     sys.path.insert(0, os.environ["SWE_UPSTREAM"])
     from swe_pretrain.bpb import plan
 
@@ -94,10 +112,13 @@ def main():
         loads[j] += row[3]
     rows = []
     for uid, repo, lo, n, nbytes in queues[dist.get_rank()]:
+        closing = [] if a.closing else None
         bits, count = score_document(
-            model, ids[lo : lo + n], cats[lo : lo + n], a.context, plan, device, bos, eos
+            model, ids[lo : lo + n], cats[lo : lo + n], a.context, plan, device, bos, eos, closing
         )
         rows.append(dict(id=uid, repo=repo, bits=bits, tokens=count, argument_bytes=nbytes))
+        if a.closing:
+            rows[-1]["closing_logodds"] = closing
         if rank == 0 and len(rows) % 10 == 0:
             print(f"Scored {len(rows)}/{len(queues[0])} sessions on rank 0", flush=True)
     a.out.mkdir(exist_ok=True, parents=True)
@@ -114,19 +135,29 @@ def main():
         ntok = sum(r["tokens"] for r in rows)
         assert len({r["id"] for r in rows}) == len(docs) == meta["docs"] == 495
         assert nbytes == meta["args_bytes"] == 6968299
-        # BOS/EOS have zero argument weight.
-        assert ntok == sum(meta["body_categories"][6:8])
         result = dict(
             arm=a.arm,
             checkpoint=str(a.checkpoint),
             N=len(rows),
             argument_bytes=nbytes,
-            argument_tokens=ntok,
             context=a.context,
-            agentic_bpb=sum(r["bits"] for r in rows) / nbytes,
             tokenizer_sha256=meta["tokenizer_sha256"],
         )
-        assert math.isfinite(result["agentic_bpb"])
+        if a.closing:
+            odds = np.array([v for r in rows for v in r["closing_logodds"]])
+            assert len(odds) == ntok == 16386 and np.isfinite(odds).all()
+            result.update(
+                closing_id=2011,
+                calls=ntok,
+                median_log_odds_nats=float(np.median(odds)),
+                mean_log_odds_nats=float(odds.mean()),
+                mean_target_nll_nats=sum(r["bits"] for r in rows) * math.log(2.0) / ntok,
+            )
+        else:
+            # BOS/EOS have zero argument weight.
+            assert ntok == sum(meta["body_categories"][6:8])
+            result.update(argument_tokens=ntok, agentic_bpb=sum(r["bits"] for r in rows) / nbytes)
+            assert math.isfinite(result["agentic_bpb"])
         (a.out / "summary.json").write_text(json.dumps(result, indent=2))
         print(result, flush=True)
     dist.destroy_process_group()
