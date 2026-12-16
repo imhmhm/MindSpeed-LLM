@@ -191,26 +191,28 @@ def tag(text):
     return ids, cats, argbytes
 
 
+def render_record(record):
+    if "messages" in record:
+        return render(record), None
+    from restore import restore
+
+    structured = restore(record)
+    try:
+        return render(structured), None
+    except ValueError as exc:
+        if str(exc) not in (
+            "Incomplete tool batch",
+            "Missing, duplicate or unexpected tool result ID",
+            "Unsupported role or orphan tool result",
+        ):
+            raise
+        return render_unpaired_archive(structured), str(exc)
+
+
 def convert(line):
     r = json.loads(line)
-    archived = "messages" not in r
-    fragment = None
     try:
-        if archived:
-            from restore import restore
-
-            r = restore(r)
-        try:
-            text = render(r)
-        except ValueError as exc:
-            if not archived or str(exc) not in (
-                "Incomplete tool batch",
-                "Missing, duplicate or unexpected tool result ID",
-                "Unsupported role or orphan tool result",
-            ):
-                raise
-            text = render_unpaired_archive(r)
-            fragment = str(exc)
+        text, fragment = render_record(r)
     except ValueError as e:
         return r["id"], r["repo_key"], str(e), None
     ids, cats, n = tag(text)
