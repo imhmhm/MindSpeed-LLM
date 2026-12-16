@@ -94,6 +94,7 @@ def build(study, dest):
     (dest / "tokenization_ailab_slm.py").write_text(src)
     for s in ("e\u0301\r\nx²₁▁", "    a\t!= b\n\n", "①㎜Ａ"):
         assert sp.decode(sp.encode(s)) == s
+    copyfile(study / "runs/native_general80/pieces.tsv", dest / "added_pieces.tsv")
     (dest / "release.json").write_text(
         json.dumps(
             dict(
