@@ -15,6 +15,7 @@ RUNS = {
     "bench_d2_32k": False,
     "bench_inkling_swarm_32k": True,
     "bench_d2_swarm_32k": True,
+    "screen_d2_flash": True,
     "screen_d2_21mix": True,
     "screen_inkling_21mix": True,
 }
@@ -46,6 +47,9 @@ def summarize(path, require_probe):
         assert gbs == {8}
         length = int(seq[1])
         v = length * 1000 / float(ms.mean())
+        last_step = max(steps)
+        assert set(steps) == set(range(1, last_step + 1))
+        reported_seconds = sum(s[0] / 1000 for s in steps.values())
         r.update(
             valid=True,
             seq=length,
@@ -55,6 +59,9 @@ def summarize(path, require_probe):
             p95_ms=float(np.percentile(ms, 95)),
             mean_ms=float(ms.mean()),
             tokens_s_npu=v,
+            physical_steps=last_step,
+            reported_train_seconds=reported_seconds,
+            all_steps_tokens_s_npu=last_step * length / reported_seconds,
             warmup_seconds=sum(steps[i][0] for i in range(1, 21)) / 1000,
             rank0_first_step_peak_mib=[float(x) for x in re.findall(r"max allocated: ([\d.]+)", log)][
                 :1
@@ -80,21 +87,24 @@ def main():
     csv_path = a.folder / "cost_matrix.csv"
     with csv_path.with_suffix(".tmp").open("w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(("job", "tokens", "npu", "tokens_s_npu_8npu_measured", "train_hours", "basis"))
+        writer.writerow(("job", "tokens", "npu", "tokens_s_npu_8npu_measured", "efficiency", "train_hours", "ideal_hours", "basis"))
         for name, metrics in res.items():
             if not (name.startswith("bench_") and metrics.get("valid")):
                 continue
             speed = metrics["tokens_s_npu"]
             for tokens in (280231936, 2600000000, 62884675584):
-                for npu in (8, 16, 32, 64, 128):
+                for npu, efficiency in ((8, 1.0), (16, 0.95), (32, 0.90), (64, 0.85), (128, 0.80)):
+                    ideal = tokens / (speed * npu * 3600)
                     writer.writerow(
                         (
                             name,
                             tokens,
                             npu,
                             round(speed, 2),
-                            round(tokens / (speed * npu * 3600), 4),
-                            "8-NPU extrapolation" if npu == 8 else "ideal linear scaling; unmeasured",
+                            efficiency,
+                            round(ideal / efficiency, 4),
+                            round(ideal, 4),
+                            "8-NPU extrapolation" if npu == 8 else "protocol planning efficiency; unmeasured",
                         )
                     )
     csv_path.with_suffix(".tmp").replace(csv_path)
