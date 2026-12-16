@@ -1,0 +1,136 @@
+"""Score Flash Dev from a local Megatron checkpoint, once per eligible target."""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import sys
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+import torch_npu
+
+from models import backbone
+
+
+@torch.inference_mode()
+def score_document(model, ids, categories, context, plan, device, bos=1, eos=2):
+    bits = 0.0
+    count = 0
+    # The AILab model reads BOS at each window, as in its training stream.
+    for lo, hi, start, prepend in plan(len(ids), context - int(bos is not None), bos, int(ids[0])):
+        start = max(start, lo + 1 - int(prepend))
+        targets = np.flatnonzero(np.isin(categories[start:hi], (6, 7))) + start
+        if not len(targets):
+            continue
+        segment = ids[lo:hi].astype(np.int64)
+        if prepend:
+            segment = np.concatenate(([bos], segment))
+        inputs = torch.from_numpy(segment).to(device)
+        boundaries = [0, *(np.flatnonzero(segment[:-1] == eos) + 1), len(segment)]
+        cu = torch.tensor(boundaries, dtype=torch.int32, device=device)
+        h = model.hidden(inputs, cu)
+        head = model.lm_head.weight.to(h.dtype)
+        for offset in range(0, len(targets), 512):
+            ix = targets[offset : offset + 512] - lo + int(prepend)
+            ix = torch.from_numpy(ix).to(device)
+            logits = F.linear(h[ix - 1], head).float()
+            bits += F.cross_entropy(logits, inputs[ix], reduction="sum").item() / math.log(2.0)
+        count += len(targets)
+    return bits, count
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("arm", choices=["inkling", "d2", "published"])
+    p.add_argument("checkpoint", type=Path)
+    p.add_argument("dev", type=Path)
+    p.add_argument("out", type=Path)
+    p.add_argument("--context", type=int, default=32768)
+    a = p.parse_args()
+    sys.path.insert(0, os.environ["SWE_UPSTREAM"])
+    from swe_pretrain.bpb import plan
+
+    rank = int(os.environ["LOCAL_RANK"])
+    torch.npu.set_device(rank)
+    dist.init_process_group("hccl")
+    device = torch.device("npu", rank)
+    if a.arm == "published":
+        from safetensors.torch import load_file
+
+        config = json.loads((a.checkpoint / "config.json").read_text())
+        model = backbone("inkling", published_config=config)
+        state = load_file(str(a.checkpoint / "model.safetensors"))
+        model.load_state_dict(state)
+        bos, eos = None, config["eos_id"]
+        # The original keeps norm and bias parameters float32, BF16 for matmuls.
+        model.to(device=device).eval()
+    else:
+        state = torch.load(a.checkpoint, weights_only=False, map_location="cpu")
+        model = backbone(a.arm)
+        model.load_state_dict(
+            {
+                k.removeprefix("backbone."): v
+                for k, v in state["model"].items()
+                if k.startswith("backbone.")
+            }
+        )
+        bos, eos = 1, 2
+        model.to(device=device, dtype=torch.bfloat16).eval()
+    del state
+    meta = json.loads((a.dev / "ready.json").read_text())
+    docs = [json.loads(s) for s in (a.dev / "docs.jsonl").read_text().splitlines()]
+    ids = np.memmap(a.dev / "ids.u16", dtype="<u2", mode="r")
+    cats = np.memmap(a.dev / "cats.u8", dtype="u1", mode="r")
+    # Balance by token count so a few 100K+ trajectories do not delay the final rank.
+    queues = [[] for _ in range(dist.get_world_size())]
+    loads = [0] * dist.get_world_size()
+    for row in sorted(docs, key=lambda v: -v[3]):
+        j = loads.index(min(loads))
+        queues[j].append(row)
+        loads[j] += row[3]
+    rows = []
+    for uid, repo, lo, n, nbytes in queues[dist.get_rank()]:
+        bits, count = score_document(
+            model, ids[lo : lo + n], cats[lo : lo + n], a.context, plan, device, bos, eos
+        )
+        rows.append(dict(id=uid, repo=repo, bits=bits, tokens=count, argument_bytes=nbytes))
+        if rank == 0 and len(rows) % 10 == 0:
+            print(f"Scored {len(rows)}/{len(queues[0])} sessions on rank 0", flush=True)
+    a.out.mkdir(exist_ok=True, parents=True)
+    shard = a.out / f"rank_{rank}.json"
+    shard.write_text(json.dumps(rows))
+    dist.barrier()
+    if rank == 0:
+        rows = [
+            r
+            for i in range(dist.get_world_size())
+            for r in json.loads((a.out / f"rank_{i}.json").read_text())
+        ]
+        nbytes = sum(r["argument_bytes"] for r in rows)
+        ntok = sum(r["tokens"] for r in rows)
+        assert len({r["id"] for r in rows}) == len(docs) == meta["docs"] == 495
+        assert nbytes == meta["args_bytes"] == 6968299
+        # BOS/EOS have zero argument weight.
+        assert ntok == sum(meta["body_categories"][6:8])
+        result = dict(
+            arm=a.arm,
+            checkpoint=str(a.checkpoint),
+            N=len(rows),
+            argument_bytes=nbytes,
+            argument_tokens=ntok,
+            context=a.context,
+            agentic_bpb=sum(r["bits"] for r in rows) / nbytes,
+            tokenizer_sha256=meta["tokenizer_sha256"],
+        )
+        assert math.isfinite(result["agentic_bpb"])
+        (a.out / "summary.json").write_text(json.dumps(result, indent=2))
+        print(result, flush=True)
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

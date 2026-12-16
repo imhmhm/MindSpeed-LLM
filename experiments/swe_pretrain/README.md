@@ -1,0 +1,34 @@
+# 22.8M SWE-PreTrain on Ascend 910B1
+
+This experiment compares the published single-pass Inkling 2 Mini backbone with a d2 hybrid of similar non-embedding size. The local pair uses the lossless native AILab general80 tokenizer, new tool slots in existing rows, and shared untied input/output vocabulary geometry. Both arms train with native Megatron DP, AdamW, and the same role/copy, conjugate-CE and two tool-MTP losses. The 3/91 result in the blog uses the published 62.88B-token checkpoint and a separate execution harness.
+
+## Inputs
+
+Use the public SWE-PreTrain checkout at `3790e6bfa46cdea50c70f108475eb73aea0c4e49` as `SWE_UPSTREAM`. The original evaluation anchor uses `wchai/swe-pretrain-swarm-recipe-22.8m-hf` at `fc5cc9d2ca577bb17c87298ad06bf1402f66cfe9`. The training loss follows the role/copy branch in the [author's recipe](https://github.com/wenhaochai/swe-pretrain-swarm/blob/939f4f433dc4afeb2f856befb0a0896b2762078a/sr-49/data-native-heavy-15m/recipe/train.py). The architecture and data licenses are provided with the original checkouts.
+
+Build the AILab release with `build_tokenizer.py STUDY DEST` using the audited tokenizer research directory beside the original HF model. The HF folder includes `tokenizer.model`, its template, generation stop IDs, and `tool_protocol.py` for SDK argument normalization and parsing a generated turn. Model weights are saved by each training job. A raw document uses BOS/EOS from IDs 1/2. An HF chat prompt inserts exactly one BOS. Strict HF decoding uses `skip_special_tokens=False` to preserve protocol tokens. Use `tool_protocol.normalize(messages)` for string-encoded SDK arguments and `tool_protocol.declarations(tools)` to normalize tool schemas.
+
+## Preparing data
+
+Use the pinned upstream `data/build_extra.py` for the official decontamination and `data/build_mix.py` for the full manifest. `mix_sample.py SPEC FLASH EXTRA WORK` selects complete sessions by a stable hash of the ID, validates per-source session/byte counts, and interleaves sessions by an independent portion of the same hash. `data.py SOURCE.jsonl.gz HF_FOLDER OUTPUT --workers 16` builds uint16 target IDs, nine category labels, document offsets and a hash receipt. Use one immutable stream for both arms. Parsing a previously rendered session must reconstruct the original rendering exactly. Source tool declarations already embedded in the system message are parsed before applying the AILab template. The Flash source's extra schema metadata was absent from the author's transcript.
+
+Use `verify_stream.py HF_FOLDER DEV_DATA DEV_TRACES RESULT.json` to compare the native stream, HF generation interface, decoded text and repository-held-out argument bytes. `verify_objective.py` checks both sides of document/row boundaries, fractional weights, the conjugate CE backward pass, and detached horizon targets. `parity.py`, `verify_band.py` and `verify_published.py` exercise end-to-end, relative window and original checkpoint parity. Both benchmark and quality jobs check gradient flow in the real MindSpeed worker on every rank.
+
+## WISEMLOps job
+
+From the MindSpeed-LLM root, set the absolute paths below to the prepared mounts. On the evaluation machine `SWE_ASSETS/hf_model/ailab_swe_v1` points to the tokenizer release, and `SWE_DATA/ml_data__ailab_swe_v1/<dataset>` points to a directory prepared by `data.py`.
+
+```bash
+export SWE_ASSETS=/absolute/path/to/assets
+export SWE_DATA=/cache/swe22
+export SWE_DEV=/cache/swe22/dev
+export SWE_UPSTREAM=/absolute/path/to/swe-pretrain
+export SWE_SAVE=/absolute/checkpoint/path/inkling_run
+export SWE_ATTENTION=split SWE_LOSS=swarm MA_NUM_GPUS=8
+bash wisemlops/jobs/webstudio_pretrain_ailab_swe_22m.sh inkling \
+    seq-length=32768 train-iters=120 dataset_name=bench
+```
+
+Use `d2` for the second arm with a separate save directory. The single-node job supports TP=PP=CP=1, MBS=1 and one microbatch per DP rank. Interrupted jobs reload the model, optimizer, scheduler and RNG from the same checkpoint path. The stored recipe identifies the stream, training schedule and architecture. `SWE_ATTENTION=tiled` selects the unfused relative-bias reference. `SWE_LOSS=role` selects the role-weighted diagnostic. `split` retains the sink and query-specific relative bias and sends far causal GQA through CANN. Both implementations bypass the public inference-only Triton functions.
+
+After two successful throughput runs, `local_wave.py EXPERIMENT_ROOT` validates the 20 + 100 timing window, budgets the pair, scores the equal-token Flash endpoints and launches the quality pair. Its checkpoint and log names match the local report. Run it with the Ascend environment sourced. To score a saved checkpoint independently, launch `score_dev.py` with torchrun on eight ranks, positional arguments `ARM CHECKPOINT DEV_DATA OUTPUT`. For the published checkpoint use arm `published` and prepare its unchanged CopyTikTok Dev input via `prepare_anchor.py`. `compare_scores.py` compares two finished Dev runs, weighting by argument bytes and resampling the same 66 repositories in pairs.

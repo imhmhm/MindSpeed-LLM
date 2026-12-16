@@ -1,0 +1,221 @@
+"""Native MindSpeed/Megatron DP pretraining on the packed SWE token/category stream."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+import numpy as np
+import torch
+from mindspeed_llm import megatron_adaptor
+from megatron.training import get_args, get_tokenizer
+from megatron.core import parallel_state as ps
+from megatron.core.enums import ModelType
+from megatron.core.transformer.module import MegatronModule
+from megatron.training.arguments import core_transformer_config_from_args
+from mindspeed_llm.training.training import pretrain
+from models import backbone, initialize, weighted_ce
+from objective import role_weights, auxiliary_scale, conjugate_map, valid_categories
+from auxiliary import Horizon
+
+
+class Packed(torch.utils.data.Dataset):
+    def __init__(self, folder, length):
+        meta = json.loads((folder / "ready.json").read_text())
+        assert (
+            meta["tokenizer_sha256"]
+            == hashlib.sha256(
+                (Path(get_args().tokenizer_name_or_path) / "tokenizer.model").read_bytes()
+            ).hexdigest()
+        )
+        assert (
+            meta["template_sha256"]
+            == hashlib.sha256(
+                (Path(get_args().tokenizer_name_or_path) / "chat_template.jinja").read_bytes()
+            ).hexdigest()
+        )
+        self.meta = meta
+        self.ids = np.memmap(folder / "ids.u16", dtype="<u2", mode="r")
+        self.cats = np.memmap(folder / "cats.u8", dtype="u1", mode="r")
+        assert len(self.ids) == len(self.cats) == meta["tokens"]
+        self.length = length
+
+    def __len__(self):
+        return (len(self.ids) - 1) // self.length
+
+    def __getitem__(self, i):
+        a = int(i) * self.length
+        b = a + self.length
+        return dict(
+            ids=torch.from_numpy(self.ids[a:b].astype("int64")),
+            targets=torch.from_numpy(self.ids[a + 1 : b + 1].astype("int64")),
+            cats=torch.from_numpy(self.cats[a + 1 : b + 1].copy()),
+        )
+
+
+def datasets(counts):
+    args = get_args()
+    train = Packed(Path(args.data_path[0]).parent, args.seq_length)
+    valid = Packed(Path(os.environ["SWE_DEV"]), args.seq_length)
+    if len(train) < counts[0]:
+        raise ValueError(f"Short training stream: {len(train)} < {counts[0]}")
+    if torch.distributed.get_rank() == 0:
+        signature = dict(
+            arm=os.environ["SWE_ARM"],
+            attention=os.environ.get("SWE_ATTENTION", "tiled"),
+            objective=os.environ.get("SWE_LOSS", "role"),
+            seed=args.seed,
+            seq_length=args.seq_length,
+            global_batch=args.global_batch_size,
+            steps=args.train_iters,
+            optimization="adamw_cosine",
+            lr=args.lr,
+            min_lr=args.min_lr,
+            train=train.meta,
+            validation=valid.meta,
+        )
+        manifest = Path(os.environ["SWE_SAVE"]) / "recipe.json"
+        if manifest.exists():
+            if json.loads(manifest.read_text()) != signature:
+                raise ValueError(
+                    "Checkpoint directory belongs to a different SWE recipe or training stream"
+                )
+        else:
+            manifest.write_text(json.dumps(signature, indent=2))
+    return train, valid, None
+
+
+class SWEModel(MegatronModule):
+    def __init__(self, config):
+        super().__init__(config)
+        args = get_args()
+        self.backbone = backbone(os.environ["SWE_ARM"])
+        initialize(self.backbone, args.seed)
+        self.share_embeddings_and_output_weights = False
+        self.probe_names = (
+            ("embed.weight", "layers.0.ff.weight", "layers.11.down.weight", "lm_head.weight")
+            if os.environ["SWE_ARM"] == "d2"
+            else (
+                "embed.weight",
+                "layers.0.q_proj.weight",
+                "layers.11.down_proj.weight",
+                "lm_head.weight",
+            )
+        )
+        self.probe_grads = {}
+        params = dict(self.backbone.named_parameters())
+
+        def capture(name):
+            def hook(grad):
+                self.probe_grads[name] = grad.detach().float().norm()
+
+            return hook
+
+        self.probe_handles = [params[n].register_hook(capture(n)) for n in self.probe_names]
+        self.probe_started = False
+        self.auxiliary = os.environ.get("SWE_LOSS", "role") == "swarm"
+        if self.auxiliary:
+            generator = torch.Generator().manual_seed(args.seed + 3030)
+            self.horizons = torch.nn.ModuleList(Horizon(512, k, generator) for k in (2, 3))
+            pairs = conjugate_map(Path(args.tokenizer_name_or_path) / "tokenizer.model")
+            self.register_buffer("conjugates", torch.tensor(pairs), persistent=False)
+
+    def set_input_tensor(self, tensor):
+        assert tensor is None or (isinstance(tensor, list) and tensor == [None])
+
+    def forward(self, ids, targets, cats, progress):
+        if self.training and torch.is_grad_enabled() and self.probe_handles:
+            if self.probe_started:
+                assert set(self.probe_grads) == set(
+                    self.probe_names
+                ), f"Missing trunk gradients {self.probe_grads.keys()}"
+                norms = {k: float(v) for k, v in self.probe_grads.items()}
+                assert all(0 < n < float("inf") for n in norms.values()), norms
+                print(f"SWE gradient probe rank {torch.distributed.get_rank()}: {norms}", flush=True)
+                for handle in self.probe_handles:
+                    handle.remove()
+                self.probe_handles.clear()
+                self.probe_grads.clear()
+            self.probe_started = True
+        assert ids.shape[0] == 1
+        ids = ids[0]
+        targets = targets[0]
+        cats = cats[0].long()
+        # Reset at BOS markers written by the packer, even for fragments beginning midway through a session.
+        start = (ids[1:] == 1).nonzero().flatten() + 1
+        cu = torch.cat((ids.new_zeros(1), start, ids.new_tensor([len(ids)]))).int()
+        h = self.backbone.hidden(ids, cu)
+        if self.training and torch.is_grad_enabled():
+            assert h.requires_grad, "Hidden states detached inside the published inference code"
+        head = self.backbone.lm_head.weight
+        table = torch.tensor(role_weights(progress), device=ids.device, dtype=torch.float32)
+        cats = valid_categories(ids, targets, cats)
+        w = table[cats]
+        h = h.to(head.dtype)
+        if not self.auxiliary:
+            return torch.stack((weighted_ce(h, head, targets, w), w.sum()))
+        scale = auxiliary_scale(progress)
+        drop = 0.03 * min(1.0, max(0.0, (1.0 - progress) / 0.18))
+        h = torch.nn.functional.dropout(h, drop, training=self.training)
+        eligible = (cats == 0) | (cats == 2) | (cats == 3) | (cats == 8)
+        other = self.conjugates[targets].masked_fill(~eligible, -1) if scale else None
+        values = [weighted_ce(h, head, targets, w, conjugates=other, beta=0.10 * scale), w.sum()]
+        for horizon, multiplier in zip(self.horizons, (0.12, 0.06)):
+            if scale and self.training:
+                num, den = horizon(h, targets, cats, self.backbone.embed.weight, head)
+                values.extend((scale * multiplier * num, den))
+            else:
+                # Mark the inactive heads for Megatron's per-parameter ready hooks.
+                zero = sum(p.view(-1)[0].float() * 0.0 for p in horizon.parameters())
+                values.extend((zero, zero.detach()))
+        return torch.stack(values)
+
+
+def provider(pre_process=True, post_process=True, **kwargs):
+    args = get_args()
+    assert (
+        pre_process
+        and post_process
+        and args.tensor_model_parallel_size
+        == args.pipeline_model_parallel_size
+        == args.context_parallel_size
+        == 1
+    )
+    assert args.micro_batch_size == 1 and args.global_batch_size == ps.get_data_parallel_world_size()
+    assert not args.calculate_per_token_loss and get_tokenizer().vocab_size in (64509, 64512)
+    return SWEModel(core_transformer_config_from_args(args))
+
+
+def loss_func(pair):
+    all_pairs = pair.detach().clone()
+    group = ps.get_data_parallel_group()
+    torch.distributed.all_reduce(all_pairs, group=group)
+    denominator = all_pairs[1].clamp_min(1e-12)
+    # Megatron averages DP gradients. The two-return schedule does not integerize soft weights.
+    world = ps.get_data_parallel_world_size()
+    loss = pair[0] * world / denominator
+    metrics = {"lm loss": (all_pairs[0], denominator)}
+    for i in range(2, len(pair), 2):
+        denom = all_pairs[i + 1].clamp_min(8.0 * world)
+        loss = loss + pair[i] * world / denom
+        metrics[f"mtp{1+i//2} loss"] = (all_pairs[i], denom)
+    return loss, metrics
+
+
+def step(iterator, model):
+    batch = next(iterator)
+    args = get_args()
+    fraction = min(1.0, getattr(args, "curr_iteration", 0) / max(1, args.train_iters - 1))
+    pair = model(*(batch[k].npu(non_blocking=True) for k in ("ids", "targets", "cats")), fraction)
+    return pair, loss_func
+
+
+if __name__ == "__main__":
+    save = Path(os.environ["SWE_SAVE"])
+    save.mkdir(parents=True, exist_ok=True)
+    sys.argv[sys.argv.index("--save") + 1] = str(save)
+    if (save / "latest_checkpointed_iteration.txt").is_file():
+        sys.argv.extend(["--load", str(save), "--exit-on-missing-checkpoint"])
+    datasets.is_distributed = True
+    pretrain(datasets, provider, ModelType.encoder_or_decoder, step)
