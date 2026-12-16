@@ -14,11 +14,14 @@ def load(path):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("d2", type=Path)
-    p.add_argument("inkling", type=Path)
+    p.add_argument("first", type=Path)
+    p.add_argument("second", type=Path)
     p.add_argument("out", type=Path)
+    p.add_argument("--labels", nargs=2, default=("d2", "inkling"))
     args = p.parse_args()
-    a, b = load(args.d2), load(args.inkling)
+    left, right = args.labels
+    assert left != right
+    a, b = load(args.first), load(args.second)
     assert set(a) == set(b) and len(a) == 495
     by_repo = {}
     for uid, row in a.items():
@@ -33,9 +36,11 @@ def main():
     total = xs.sum(axis=0)
     assert total[2] == 6968299 and len(xs) == 66
     result = dict(
-        d2_bpb=total[0] / total[2],
-        inkling_bpb=total[1] / total[2],
-        delta_d2_minus_inkling=(total[0] - total[1]) / total[2],
+        **{
+            f"{left}_bpb": total[0] / total[2],
+            f"{right}_bpb": total[1] / total[2],
+            f"delta_{left}_minus_{right}": (total[0] - total[1]) / total[2],
+        },
         paired_repository_bootstrap_95=bounds,
         replicates=10000,
         seed=3668,

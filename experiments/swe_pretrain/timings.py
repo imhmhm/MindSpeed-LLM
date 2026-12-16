@@ -83,11 +83,16 @@ def main():
     temp.write_text(json.dumps(res, indent=2))
     temp.replace(path)
     csv_path = a.folder / "cost_matrix.csv"
+    budgets = [("local_pair", 280231936), ("architecture_table_nominal", 2600000000), ("author_copytiktok_full", 62884675584)]
+    native = a.folder / "full_pass_estimate.json"
+    if native.is_file():
+        budgets.append(("estimated_ailab_full", json.loads(native.read_text())["estimated_full_ailab_tokens"]))
     with csv_path.with_suffix(".tmp").open("w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
             (
                 "job",
+                "data_budget",
                 "tokens",
                 "npu",
                 "tokens_s_npu_8npu_measured",
@@ -101,12 +106,13 @@ def main():
             if not (name.startswith("bench_") and metrics.get("valid")):
                 continue
             speed = metrics["tokens_s_npu"]
-            for tokens in (280231936, 2600000000, 62884675584):
+            for budget, tokens in budgets:
                 for npu, efficiency in ((8, 1.0), (16, 0.95), (32, 0.90), (64, 0.85), (128, 0.80)):
                     ideal = tokens / (speed * npu * 3600)
                     writer.writerow(
                         (
                             name,
+                            budget,
                             tokens,
                             npu,
                             round(speed, 2),
