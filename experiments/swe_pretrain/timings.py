@@ -103,7 +103,7 @@ def main():
             )
         )
         for name, metrics in res.items():
-            if not (name.startswith("bench_") and metrics.get("valid")):
+            if not metrics.get("valid") or not (name.startswith("bench_") or name.endswith("_21mix")):
                 continue
             speed = metrics["tokens_s_npu"]
             for budget, tokens in budgets:
