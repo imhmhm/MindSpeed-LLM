@@ -24,6 +24,13 @@ def build(study, dest):
     # Native packing writes BOS by ID. HF chat rendering supplies it once via its
     # standard bos_token template argument, including for generation prompts.
     template = "{{- bos_token | default('') -}}" + template
+    # The public synthetic source can declare the same name twice. Preserve both
+    # original schemas when reading an archive, keep the serving interface strict.
+    duplicate = "or fn.name in ns.names"
+    assert template.count(duplicate) == 1
+    template = template.replace(
+        duplicate, "or (fn.name in ns.names and not (archived_declarations | default(false)))"
+    )
     specials = ["<think>", "</think>", *TOOLS]
     for index, spelling in enumerate(TOOLS, 335):
         old = f"[extra_id_{index-85}]"

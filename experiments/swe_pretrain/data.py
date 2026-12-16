@@ -109,7 +109,11 @@ def chat_inputs(r):
 def render(r):
     messages, tools = chat_inputs(r)
     return template.render(
-        messages=messages, tools=tools, allow_positional=True, add_generation_prompt=False
+        messages=messages,
+        tools=tools,
+        archived_declarations=True,
+        allow_positional=True,
+        add_generation_prompt=False,
     )
 
 

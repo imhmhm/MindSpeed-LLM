@@ -60,20 +60,26 @@ def train(arm, label, data, steps, env, results, saves, port):
     final = get_checkpoint(folder, steps)
     if not final:
         cfg = dict(env, SWE_ARM=arm, SWE_SAVE=str(folder), MASTER_PORT=str(port))
-        run(
-            [
-                "bash",
-                "wisemlops/jobs/webstudio_pretrain_ailab_swe_22m.sh",
-                arm,
-                "seq-length=32768",
-                f"dataset_name={data}",
-                f"train-iters={steps}",
-                "save-interval=250",
-                f"eval-interval={steps}",
-            ],
-            results / (label + ".log"),
-            cfg,
-        )
+        argv = [
+            "bash",
+            "wisemlops/jobs/webstudio_pretrain_ailab_swe_22m.sh",
+            arm,
+            "seq-length=32768",
+            f"dataset_name={data}",
+            f"train-iters={steps}",
+            "save-interval=250",
+            f"eval-interval={steps}",
+        ]
+        # Actually reload the model/Adam/RNG state after the first checkpoint of the 21-source d2 arm.
+        if (
+            label == "screen_d2_21mix"
+            and steps > 250
+            and not (folder / "latest_checkpointed_iteration.txt").exists()
+        ):
+            run(argv + ["exit-interval=250"], results / (label + ".log"), cfg)
+            if not get_checkpoint(folder, 250):
+                raise RuntimeError("Scheduled resume check did not produce iteration 250")
+        run(argv, results / (label + ".log"), cfg)
         final = get_checkpoint(folder, steps)
     if not final:
         raise RuntimeError(f"Missing final checkpoint for {label}")
