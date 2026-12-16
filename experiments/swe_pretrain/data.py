@@ -25,12 +25,18 @@ def fail(message):
 
 
 def setup(directory):
-    global tok, template, lengths, canon
+    global tok, template, archive_template, lengths, canon
     tok = spm.SentencePieceProcessor(model_file=str(directory / "tokenizer.model"))
     env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
     env.globals["raise_exception"] = fail
     env.filters["tojson"] = lambda obj, **opts: json.dumps(obj, **{"ensure_ascii": False, **opts})
-    template = env.from_string((directory / "chat_template.jinja").read_text())
+    source = (directory / "chat_template.jinja").read_text()
+    template = env.from_string(source)
+    # Historic SWE calls sometimes used JSON null, e.g. a zero-argument finish.
+    # Only the archive path retains those typed values. The deployed HF protocol is unchanged.
+    check = "fn.arguments is not mapping"
+    assert source.count(check) == 1
+    archive_template = env.from_string(source.replace(check, "fn.arguments is undefined"))
     pieces = [
         (bytes([int(tok.id_to_piece(i)[3:5], 16)]) if tok.is_byte(i) else tok.id_to_piece(i).encode())
         for i in range(tok.vocab_size())
@@ -64,7 +70,7 @@ def canonical_args(raw):
         return raw
 
 
-def chat_inputs(r):
+def chat_inputs(r, *, from_archive=False):
     messages = []
     # Only declarations actually included by the public data renderer enter training.
     # Flash has separate side metadata that the paper does not put in its transcript.
@@ -96,7 +102,7 @@ def chat_inputs(r):
             calls = []
             for c in m["tool_calls"]:
                 a = canonical_args(c["arguments"])
-                if not isinstance(a, dict):
+                if not from_archive and not isinstance(a, dict):
                     raise ValueError("non-object call argument")
                 call = dict(function=dict(name=c["name"], arguments=a))
                 if c.get("id") is not None:
@@ -107,9 +113,10 @@ def chat_inputs(r):
     return messages, tools
 
 
-def render(r):
-    messages, tools = chat_inputs(r)
-    return template.render(
+def render(r, *, from_archive=False):
+    messages, tools = chat_inputs(r, from_archive=from_archive)
+    renderer = archive_template if from_archive else template
+    return renderer.render(
         messages=messages,
         tools=tools,
         archived_declarations=True,
@@ -120,7 +127,7 @@ def render(r):
 
 def render_unpaired_archive(r):
     """Keep every observed message in order when an ID-less archived tool batch is truncated."""
-    messages, tools = chat_inputs(r)
+    messages, tools = chat_inputs(r, from_archive=True)
     system = messages[:1] if messages and messages[0]["role"] == "system" else []
     body = messages[len(system) :]
     if any(
@@ -129,17 +136,17 @@ def render_unpaired_archive(r):
     ):
         raise ValueError("Ambiguous keyed results in archived transcript")
     options = dict(archived_declarations=True, allow_positional=True, add_generation_prompt=False)
-    rendered = [template.render(messages=system, tools=tools, **options)]
+    rendered = [archive_template.render(messages=system, tools=tools, **options)]
     dummy_system = {"role": "system", "content": ""}
-    prefix = template.render(messages=[dummy_system], tools=None, **options)
-    literal = template.module.literal
+    prefix = archive_template.render(messages=[dummy_system], tools=None, **options)
+    literal = archive_template.module.literal
     for is_result, group in groupby(body, key=lambda m: m["role"] == "tool"):
         if is_result:
             outputs = ["<tool_response>\n" + literal(m["content"]) + "\n</tool_response>" for m in group]
             rendered.append("[extra_id_254]user\n" + "\n".join(outputs) + "[extra_id_255]\n")
         else:
             for m in group:
-                one = template.render(messages=[dummy_system, m], tools=None, **options)
+                one = archive_template.render(messages=[dummy_system, m], tools=None, **options)
                 assert one.startswith(prefix)
                 rendered.append(one[len(prefix) :])
     return "".join(rendered)
@@ -198,7 +205,7 @@ def render_record(record):
 
     structured = restore(record)
     try:
-        return render(structured), None
+        return render(structured, from_archive=True), None
     except ValueError as exc:
         if str(exc) not in (
             "Incomplete tool batch",

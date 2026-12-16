@@ -65,11 +65,73 @@ def count_batch(task):
     return result
 
 
+def recount_rejections(args, signature):
+    previous = json.loads(args.recover_from.read_text())
+    original = previous["signature"]
+    assert all(signature[k] == original[k] for k in ("tokenizer", "template", "corpus"))
+    # The archive-only extension accepts additional JSON types; all previously accepted texts
+    # render identically. Keep the original SHA and the exact session IDs replayed below.
+    directory = args.work / hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest()[:16]
+    assert directory.is_dir()
+    data.setup(args.tokenizer)
+    expected = {(source, uid): reason for source, uid, reason in previous["rejection_ledger"]}
+    assert len(expected) == previous["rejected"]
+    repaired = []
+    remaining = []
+    for receipt in sorted(directory.glob("*.json")):
+        batch = json.loads(receipt.read_text())
+        if not batch["rejected"]:
+            continue
+        name, start, end = receipt.stem.rsplit("-", 2)
+        selected = dict(batch["rejected"])
+        with (args.extra / name / "sessions.jsonl.gz").open("rb") as stream:
+            stream.seek(int(start))
+            lines = gzip.decompress(stream.read(int(end) - int(start))).split(b"\n")
+        for line in lines:
+            if not line:
+                continue
+            row = json.loads(line)
+            uid = row["id"]
+            if uid not in selected:
+                continue
+            reason = selected.pop(uid)
+            assert expected.pop((name, uid)) == reason
+            try:
+                rendered, fragment = data.render_record(row)
+            except ValueError as error:
+                remaining.append([name, uid, str(error)])
+                continue
+            tokens = len(data.tok.encode(rendered)) + 2
+            totals = previous["by_source"][name]
+            totals["tokens"] += tokens
+            totals["rejected"] -= 1
+            totals["missing_result_sessions"] += int(fragment is not None)
+            repaired.append([name, uid, reason, tokens])
+        assert not selected
+    assert not expected
+    accepted = sum(s["tokens"] for s in previous["by_source"].values())
+    previous.update(
+        recovered_with=signature,
+        repaired=repaired,
+        rejected=len(remaining),
+        rejection_ledger=remaining,
+        tokens_in_all_accepted_sessions=accepted,
+        exact_full_native_tokens=None if remaining else accepted,
+    )
+    args.out.write_text(json.dumps(previous, indent=2))
+    print("Recovered", len(repaired), "remaining", len(remaining), "tokens", accepted, flush=True)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("extra", "manifest", "flash_receipt", "tokenizer", "work", "out"):
         p.add_argument(name, type=Path)
     p.add_argument("--workers", type=int, default=48)
+    p.add_argument(
+        "--recover-from",
+        type=Path,
+        help="Replay a prior report's rejected rows after an acceptance-only renderer extension.",
+    )
     args = p.parse_args()
     manifest = json.loads(args.manifest.read_text())
     flash = json.loads(args.flash_receipt.read_text())
@@ -82,6 +144,9 @@ def main():
     for file, key in (("tokenizer.model", "tokenizer"), ("chat_template.jinja", "template")):
         assert hashlib.sha256((args.tokenizer / file).read_bytes()).hexdigest() == signature[key]
     assert flash["rejected"] == 0
+    if args.recover_from:
+        recount_rejections(args, signature)
+        return
     directory = (
         args.work / hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:16]
     )
