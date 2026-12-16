@@ -29,6 +29,12 @@ def summarize(path, require_probe):
     }
     r = dict(completed_step=max(steps, default=0), steady_window=[21, 120])
     r["gradient_probe_ranks"] = sorted(set(map(int, re.findall(r"SWE gradient probe rank (\d+):", log))))
+    r["training_peak_bytes_by_rank"] = {
+        rank: {"allocated": int(a), "reserved": int(b)}
+        for rank, a, b in re.findall(
+            r"SWE training peak rank (\d+) allocated (\d+) reserved (\d+) bytes", log
+        )
+    }
     if seq and all(i in steps for i in range(1, 121)):
         measured = [steps[i] for i in range(21, 121)]
         if any(s[2] or s[3] for s in steps.values()) or (

@@ -207,6 +207,13 @@ def step(iterator, model):
     batch = next(iterator)
     args = get_args()
     fraction = min(1.0, getattr(args, "curr_iteration", 0) / max(1, args.train_iters - 1))
+    if torch.is_grad_enabled() and getattr(args, "curr_iteration", -1) == args.train_iters - 1:
+        rank = torch.distributed.get_rank()
+        print(
+            f"SWE training peak rank {rank} allocated {torch.npu.max_memory_allocated()} "
+            f"reserved {torch.npu.max_memory_reserved()} bytes",
+            flush=True,
+        )
     pair = model(*(batch[k].npu(non_blocking=True) for k in ("ids", "targets", "cats")), fraction)
     return pair, loss_func
 
