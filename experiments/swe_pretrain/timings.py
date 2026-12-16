@@ -87,6 +87,11 @@ def main():
     native = a.folder / "full_pass_estimate.json"
     if native.is_file():
         budgets.append(("estimated_ailab_full", json.loads(native.read_text())["estimated_full_ailab_tokens"]))
+    census = a.folder / "full_pass_exact.json"
+    if census.is_file():
+        exact_tokens = json.loads(census.read_text())["exact_full_native_tokens"]
+        if exact_tokens is not None:
+            budgets.append(("exact_ailab_full", exact_tokens))
     with csv_path.with_suffix(".tmp").open("w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
