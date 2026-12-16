@@ -1,7 +1,8 @@
 """Deterministic one-pass sample from each of the author's 21 decontaminated sources."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 import gzip
 import hashlib
 import json
@@ -59,8 +60,9 @@ def main():
     a = p.parse_args()
     a.work.mkdir(exist_ok=True, parents=True)
     specs = json.loads(a.spec.read_text())["sources"]
-    with ThreadPoolExecutor(8) as ex:
-        results = list(ex.map(lambda s: select_source(s, a.flash, a.extra, a.work), specs))
+    select = partial(select_source, flash=a.flash, extra=a.extra, work=a.work)
+    with ProcessPoolExecutor(min(16, len(specs))) as ex:
+        results = list(ex.map(select, specs))
     db = sqlite3.connect(a.work / "merge.sqlite")
     with db:
         db.execute("DROP TABLE IF EXISTS mix")
