@@ -3,6 +3,7 @@
 import argparse
 import gzip
 import hashlib
+from itertools import groupby
 import json
 import multiprocessing as mp
 import re
@@ -117,6 +118,33 @@ def render(r):
     )
 
 
+def render_unpaired_archive(r):
+    """Keep every observed message in order when an ID-less archived tool batch is truncated."""
+    messages, tools = chat_inputs(r)
+    system = messages[:1] if messages and messages[0]["role"] == "system" else []
+    body = messages[len(system) :]
+    if any(
+        m.get("tool_call_id") is not None or any(c.get("id") is not None for c in m.get("tool_calls", []))
+        for m in body
+    ):
+        raise ValueError("Ambiguous keyed results in archived transcript")
+    options = dict(archived_declarations=True, allow_positional=True, add_generation_prompt=False)
+    rendered = [template.render(messages=system, tools=tools, **options)]
+    dummy_system = {"role": "system", "content": ""}
+    prefix = template.render(messages=[dummy_system], tools=None, **options)
+    literal = template.module.literal
+    for is_result, group in groupby(body, key=lambda m: m["role"] == "tool"):
+        if is_result:
+            outputs = ["<tool_response>\n" + literal(m["content"]) + "\n</tool_response>" for m in group]
+            rendered.append("[extra_id_254]user\n" + "\n".join(outputs) + "[extra_id_255]\n")
+        else:
+            for m in group:
+                one = template.render(messages=[dummy_system, m], tools=None, **options)
+                assert one.startswith(prefix)
+                rendered.append(one[len(prefix) :])
+    return "".join(rendered)
+
+
 def tag(text):
     raw = text.encode()
     ids = np.array(tok.encode(text), dtype=np.uint16)
@@ -165,22 +193,34 @@ def tag(text):
 
 def convert(line):
     r = json.loads(line)
+    archived = "messages" not in r
+    fragment = None
     try:
-        if "messages" not in r:
+        if archived:
             from restore import restore
 
             r = restore(r)
-        text = render(r)
+        try:
+            text = render(r)
+        except ValueError as exc:
+            if not archived or str(exc) not in (
+                "Incomplete tool batch",
+                "Missing, duplicate or unexpected tool result ID",
+                "Unsupported role or orphan tool result",
+            ):
+                raise
+            text = render_unpaired_archive(r)
+            fragment = str(exc)
     except ValueError as e:
         return r["id"], r["repo_key"], str(e), None
     ids, cats, n = tag(text)
-    return r["id"], r["repo_key"], None, (ids, cats, n)
+    return r["id"], r["repo_key"], None, (ids, cats, n, fragment)
 
 
 def prepare(args):
     args.out.mkdir(parents=True, exist_ok=False)
     hist = np.zeros(9, dtype=np.int64)
-    docs = tokens = argbytes = 0
+    docs = tokens = argbytes = partials = 0
     digest = hashlib.sha256()
     with gzip.open(args.source, "rb") as src, mp.Pool(
         args.workers, initializer=setup, initargs=(args.tokenizer,)
@@ -192,7 +232,11 @@ def prepare(args):
         args.out / "rejects.jsonl"
     ).open(
         "w"
-    ) as rejects:
+    ) as rejects, (
+        args.out / "unpaired_archive.jsonl"
+    ).open(
+        "w"
+    ) as fragments:
         selected = (
             line
             for line in src
@@ -207,7 +251,10 @@ def prepare(args):
             if error:
                 rejects.write(json.dumps([uid, error]) + "\n")
                 continue
-            ids, cats, n = payload
+            ids, cats, n, fragment = payload
+            if fragment:
+                fragments.write(json.dumps([uid, fragment]) + "\n")
+                partials += 1
             np.array([1], dtype="<u2").tofile(fi)
             ids.astype("<u2", copy=False).tofile(fi)
             np.array([2], dtype="<u2").tofile(fi)
@@ -231,6 +278,7 @@ def prepare(args):
         session_order_sha256=digest.hexdigest(),
         tokenizer_sha256=hashlib.sha256((args.tokenizer / "tokenizer.model").read_bytes()).hexdigest(),
         rejected=sum(1 for _ in (args.out / "rejects.jsonl").open()),
+        unpaired_archived_sessions=partials,
     )
     receipt["template_sha256"] = hashlib.sha256(
         (args.tokenizer / "chat_template.jinja").read_bytes()

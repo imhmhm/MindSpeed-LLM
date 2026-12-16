@@ -63,9 +63,7 @@ def summarize(path, require_probe):
             reported_train_seconds=reported_seconds,
             all_steps_tokens_s_npu=last_step * length / reported_seconds,
             warmup_seconds=sum(steps[i][0] for i in range(1, 21)) / 1000,
-            rank0_first_step_peak_mib=[float(x) for x in re.findall(r"max allocated: ([\d.]+)", log)][
-                :1
-            ],
+            rank0_first_step_peak_mib=[float(x) for x in re.findall(r"max allocated: ([\d.]+)", log)][:1],
             estimated_train_hours={str(b): b * 1e9 / (8 * v * 3600) for b in (0.28, 2.6, 62.884675584)},
         )
     return r
@@ -87,7 +85,18 @@ def main():
     csv_path = a.folder / "cost_matrix.csv"
     with csv_path.with_suffix(".tmp").open("w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(("job", "tokens", "npu", "tokens_s_npu_8npu_measured", "efficiency", "train_hours", "ideal_hours", "basis"))
+        writer.writerow(
+            (
+                "job",
+                "tokens",
+                "npu",
+                "tokens_s_npu_8npu_measured",
+                "efficiency",
+                "train_hours",
+                "ideal_hours",
+                "basis",
+            )
+        )
         for name, metrics in res.items():
             if not (name.startswith("bench_") and metrics.get("valid")):
                 continue
@@ -104,7 +113,11 @@ def main():
                             efficiency,
                             round(ideal / efficiency, 4),
                             round(ideal, 4),
-                            "8-NPU extrapolation" if npu == 8 else "protocol planning efficiency; unmeasured",
+                            (
+                                "8-NPU extrapolation"
+                                if npu == 8
+                                else "protocol planning efficiency; unmeasured"
+                            ),
                         )
                     )
     csv_path.with_suffix(".tmp").replace(csv_path)

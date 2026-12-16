@@ -44,12 +44,19 @@ def account(folder, source_path, steps, length, global_batch):
             documents[source] += 1
     assert sum(positions.values()) == budget
     return dict(
-        steps=steps, length=length, global_batch=global_batch, positions=budget,
-        targets_by_category=histogram.tolist(), masked=int(histogram[9]),
+        steps=steps,
+        length=length,
+        global_batch=global_batch,
+        positions=budget,
+        targets_by_category=histogram.tolist(),
+        masked=int(histogram[9]),
         argument_targets=int(histogram[6] + histogram[7]),
-        unique_session_positions_by_source=positions, sessions_touched_by_source=documents,
-        input_ids_sha256=hashes[0].hexdigest(), masked_categories_sha256=hashes[1].hexdigest(),
-        tokenizer_sha256=meta["tokenizer_sha256"], template_sha256=meta["template_sha256"],
+        unique_session_positions_by_source=positions,
+        sessions_touched_by_source=documents,
+        input_ids_sha256=hashes[0].hexdigest(),
+        masked_categories_sha256=hashes[1].hexdigest(),
+        tokenizer_sha256=meta["tokenizer_sha256"],
+        template_sha256=meta["template_sha256"],
     )
 
 
