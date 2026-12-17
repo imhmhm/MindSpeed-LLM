@@ -1,14 +1,16 @@
 # 22.8M SWE-PreTrain on Ascend 910B1
 
-This experiment compares the published single-pass Inkling 2 Mini backbone with a d2 hybrid of similar non-embedding size. The local pair uses the lossless native AILab general80 tokenizer, new tool slots in existing rows, and shared untied input/output vocabulary geometry. Both arms train with native Megatron DP, AdamW, and the same role/copy, conjugate-CE and two tool-MTP losses. The 3/91 result in the blog uses the published 62.88B-token checkpoint and a separate execution harness.
+This experiment compares the published single-pass Inkling 2 Mini backbone with a d2 hybrid of similar non-embedding size. The current matrix crosses the two backbones with AILab digit/CJK and the author’s CopyTikTok. Each model has untied input and output embeddings. Both arms train with native Megatron DP, AdamW, and the same role/copy, conjugate-CE and two tool-MTP losses. The 3/91 result in the blog uses the published 62.88B-token checkpoint and a separate execution harness.
 
 ## Current 21-source release
 
 Use the [full-data MTP job and local reproduction instructions](FULL.md) for the December 17 experiment. It uses the updated AILab digit/CJK tokenizer and tool template and an original-format CopyTikTok control. The primary AgenticBPB uses the unmodified published evaluation texts. The older general80 experiment below remains reproducible as an independent baseline.
 
-## Inputs
+## Pinned upstream inputs
 
 Use the public SWE-PreTrain checkout at `3790e6bfa46cdea50c70f108475eb73aea0c4e49` as `SWE_UPSTREAM`. The original evaluation anchor uses `wchai/swe-pretrain-swarm-recipe-22.8m-hf` at `fc5cc9d2ca577bb17c87298ad06bf1402f66cfe9`. The training loss follows the role/copy branch in the [author's recipe](https://github.com/wenhaochai/swe-pretrain-swarm/blob/939f4f433dc4afeb2f856befb0a0896b2762078a/sr-49/data-native-heavy-15m/recipe/train.py). The architecture and data licenses are provided with the original checkouts.
+
+## Historical general80 runs (v1)
 
 Build the AILab release with `build_tokenizer.py STUDY DEST` using the audited tokenizer research directory beside the original HF model. The HF folder includes `tokenizer.model`, its template, generation stop IDs, and `tool_protocol.py` for SDK argument normalization and parsing a generated turn. Model weights are saved by each training job. A raw document uses BOS/EOS from IDs 1/2. An HF chat prompt inserts exactly one BOS. Strict HF decoding uses `skip_special_tokens=False` to preserve protocol tokens. Use `tool_protocol.normalize(messages)` for string-encoded SDK arguments and `tool_protocol.declarations(tools)` to normalize tool schemas.
 

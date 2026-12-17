@@ -1,4 +1,5 @@
 """Validate the completed release, compute one epoch with a loss-masked tail, optionally stage locally."""
+
 import argparse
 import hashlib
 import json
@@ -9,69 +10,124 @@ import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
+
 def digest(path):
-    with path.open('rb') as f:
-        return hashlib.file_digest(f,'sha256').hexdigest()
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
-def check(ok,why):
-    if not ok:raise ValueError(why)
 
-def prepare(home,world,cache=None):
-    tag="ailab_swe_r2"
-    source=home/"ml_data"/("ml_data__"+tag)
-    train=source/"swe_pretrain_21mix"
-    release=train/"ready.json"
-    check(release.is_file(),"Full release has not passed verification. Missing "+str(release))
-    m=json.loads(release.read_text())
-    check(m['kind']=='ailab' and m['docs']==1756559 and not m['rejected'],"Incomplete or wrong corpus")
-    check(len(m["by_source"])==21 and sum(m["by_source"].values())==m["docs"],"Source totals")
-    check(sum(p["tokens"] for p in m["parts"])==m["tokens"],"Token totals")
-    check(m['version']['permutation']=='b7cab861d476a95e69a8d5ff201e4bd446cbe21b2b570ac87cd04a4168fefcb2',"Bad session order")
-    tok=home/'hf_model'/tag
-    check(digest(tok/'tokenizer.model')==m['tokenizer_sha256']=='a4085208697881cd1464a2f8125cac617cfcf743fc32db1c17f65ad1bc68e7cb','Tokenizer mismatch')
-    check(digest(tok/'chat_template.jinja')==m['template_sha256']=='81cfd3cf0199736d55df82b882ac1e83bf2bcef2e51a0f6d1549377ce1303230','Template mismatch')
-    check(digest(tok/'conjugates.npy')==CONJUGATES,'Wrong conjugates')
-    check(digest(source/'swe_reference/swe_pretrain/models/swarm_recipe.py')=='b3757dc9adc7074249cd86038d90fdd26a36410568beb600db05f6521722ef3b','Wrong reference')
-    files=[]
-    for view in ('local','original'):
-        sub=source/('swe_dev_'+view)
-        d=json.loads((sub/'ready.json').read_text())
-        check(d['view']==view and d['docs']==495 and d['args_bytes']==6968299 and d['tokenizer_sha256']==m['tokenizer_sha256'],'Wrong Dev split')
-        for name,sha in d['streams_sha256'].items():
-            check(digest(sub/name)==sha,'Invalid Dev file '+name)
-    for i,part in enumerate(m['parts']):
-        check(part['name']==f'part-{i:03d}',"Out-of-order parts")
-        for name,width in (('ids.u16',2),('cats.u8',1)):
-            file=part['name']+'.'+name
-            files.append((train/file,part['tokens']*width,part['files'][file]))
+def check(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def prepare(home, world, cache=None):
+    tag = "ailab_swe_r2"
+    source = home / "ml_data" / ("ml_data__" + tag)
+    train = source / "swe_pretrain_21mix"
+    release = train / "ready.json"
+    check(release.is_file(), "Full release has not passed verification. Missing " + str(release))
+    manifest_hash = digest(release)
+    check(
+        manifest_hash == "998d4f0b69d79b9001d81c97fd448fb22138c562eefbf7f22533335cc1699043",
+        "The release differs from the audited 21-source R2 epoch",
+    )
+    m = json.loads(release.read_text())
+    check(
+        m["kind"] == "ailab" and m["docs"] == 1756559 and not m["rejected"], "Incomplete or wrong corpus"
+    )
+    check(
+        len(m["parts"]) == 108 and sum(m["body_categories"]) + m["docs"] == m["tokens"],
+        "Unaccounted training positions",
+    )
+    check(len(m["by_source"]) == 21 and sum(m["by_source"].values()) == m["docs"], "Source totals")
+    check(sum(p["tokens"] for p in m["parts"]) == m["tokens"], "Token totals")
+    check(
+        m["version"]["permutation"]
+        == "b7cab861d476a95e69a8d5ff201e4bd446cbe21b2b570ac87cd04a4168fefcb2",
+        "Bad session order",
+    )
+    tok = home / "hf_model" / tag
+    check(
+        digest(tok / "tokenizer.model")
+        == m["tokenizer_sha256"]
+        == "a4085208697881cd1464a2f8125cac617cfcf743fc32db1c17f65ad1bc68e7cb",
+        "Tokenizer mismatch",
+    )
+    check(
+        digest(tok / "chat_template.jinja")
+        == m["template_sha256"]
+        == "81cfd3cf0199736d55df82b882ac1e83bf2bcef2e51a0f6d1549377ce1303230",
+        "Template mismatch",
+    )
+    check(
+        digest(tok / "tokenizer_config.json")
+        == "4bfc154320175b2acaa1c971171eada8017c3e434507b1874fe20b36c39c563f",
+        "HF special-token policy mismatch",
+    )
+    check(digest(tok / "conjugates.npy") == CONJUGATES, "Wrong conjugates")
+    reference = json.loads(Path(__file__).with_name("reference_sha256.json").read_text())
+    for name, expected in reference.items():
+        check(digest(source / "swe_reference" / name) == expected, "Wrong reference file " + name)
+    files = []
+    for view in ("local", "original"):
+        sub = source / ("swe_dev_" + view)
+        d = json.loads((sub / "ready.json").read_text())
+        check(
+            d["view"] == view
+            and d["docs"] == 495
+            and d["args_bytes"] == 6968299
+            and d["tokenizer_sha256"] == m["tokenizer_sha256"],
+            "Wrong Dev split",
+        )
+        check(set(d["streams_sha256"]) == {"ids.u16", "cats.u8", "docs.jsonl"}, "Incomplete Dev split")
+        for name, sha in d["streams_sha256"].items():
+            check(digest(sub / name) == sha, "Invalid Dev file " + name)
+    for i, part in enumerate(m["parts"]):
+        check(part["name"] == f"part-{i:03d}", "Out-of-order parts")
+        for name, width in (("ids.u16", 2), ("cats.u8", 1)):
+            file = part["name"] + "." + name
+            files.append((train / file, part["tokens"] * width, part["files"][file]))
+
     def stage(task):
-        f,size,sha=task
-        check(f.stat().st_size==size,'Wrong size '+str(f))
-        if not cache:return
-        path=cache/'ml_data__ailab_swe_r2'/train.name/f.name
-        path.parent.mkdir(exist_ok=True,parents=True)
-        if path.is_file() and path.stat().st_size==size and digest(path)==sha:return
-        temp=path.with_suffix(path.suffix+'.tmp')
-        with f.open('rb') as src,temp.open('wb') as out:
-            shutil.copyfileobj(src,out,8<<20)
-        check(digest(temp)==sha,'Staging checksum failed '+str(f))
+        f, size, sha = task
+        check(f.stat().st_size == size, "Wrong size " + str(f))
+        if not cache:
+            return
+        path = cache / "ml_data__ailab_swe_r2" / train.name / f.name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        if path.is_file() and path.stat().st_size == size and digest(path) == sha:
+            return
+        temp = path.with_suffix(path.suffix + ".tmp")
+        with f.open("rb") as src, temp.open("wb") as out:
+            shutil.copyfileobj(src, out, 8 << 20)
+        check(digest(temp) == sha, "Staging checksum failed " + str(f))
         temp.replace(path)
-    with ThreadPoolExecutor(max_workers=6) as pool:list(pool.map(stage,files))
-    if cache:
-        shutil.copyfile(release,cache/'ml_data__ailab_swe_r2'/train.name/'ready.json')
-    check(world>0 and world<=128,'Unsupported DP size')
-    batch=world*32768
-    steps=math.ceil(m['tokens']/batch)
-    return dict(world=world,actual_tokens=m['tokens'],steps=steps,tail_masked=steps*batch-m['tokens'],
-                save_interval=math.ceil(2e9/batch),manifest_sha256=digest(release))
 
-CONJUGATES="69052f6fd6731025aa09be80f0c5e39c46d59d19642964de47f893d3c1a14141"
-if __name__=='__main__':
-    p=argparse.ArgumentParser()
-    p.add_argument('home',type=Path)
-    p.add_argument('world',type=int)
-    p.add_argument('--stage',type=Path)
-    a=p.parse_args()
-    plan=prepare(a.home,a.world,a.stage)
-    print(json.dumps(plan),file=sys.stderr,flush=True)
-    print(plan['steps'],plan['save_interval'],plan['actual_tokens'],plan['manifest_sha256'][:12])
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(stage, files))
+    if cache:
+        shutil.copyfile(release, cache / "ml_data__ailab_swe_r2" / train.name / "ready.json")
+    check(world > 0 and world <= 128, "Unsupported DP size")
+    batch = world * 32768
+    steps = math.ceil(m["tokens"] / batch)
+    return dict(
+        world=world,
+        actual_tokens=m["tokens"],
+        steps=steps,
+        tail_masked=steps * batch - m["tokens"],
+        save_interval=math.ceil(2e9 / batch),
+        manifest_sha256=manifest_hash,
+    )
+
+
+CONJUGATES = "69052f6fd6731025aa09be80f0c5e39c46d59d19642964de47f893d3c1a14141"
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("home", type=Path)
+    p.add_argument("world", type=int)
+    p.add_argument("--stage", type=Path)
+    a = p.parse_args()
+    plan = prepare(a.home, a.world, a.stage)
+    print(json.dumps(plan), file=sys.stderr, flush=True)
+    print(plan["steps"], plan["save_interval"], plan["actual_tokens"], plan["manifest_sha256"][:12])

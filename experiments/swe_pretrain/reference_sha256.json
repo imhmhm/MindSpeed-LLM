@@ -1,0 +1,12 @@
+{
+  "DATA_LICENSE.md": "7056b9e2c5dba8499ab9b0bbfcd40ee7b895ec65c000fe72269ac24f7665e7d0",
+  "LICENSE": "67b31db63865fe5dabd3658d4d7e0b2fc272c6699e9b0163814d7180f53d42e8",
+  "LICENSE.OpenMDW-1.1": "2ab44b68365473c112f5092211a38f231cb23e50de68b75a13369adbd76a74df",
+  "data/build_splits.py": "9adcdef6dad006ab2991e1c95aaca9d882e4fdf5037bdfd70137ce7abd5754e8",
+  "manifest.json": "1580219823797d8837e323d5788aee2735f4bdaa8343c70c5ec23fc7fb7aabb1",
+  "source_receipt.json": "183e92b1be1b7dce22c53884ad987ab116aa1c1c3461c17eb4e7800a2d986264",
+  "swe_pretrain/__init__.py": "91447944015cec709e8aa7655f7e9d64e1e4508e7023a57fe3746911c0fc6fed",
+  "swe_pretrain/bpb.py": "a6f7ef9078d4e51c171da214d501b34d3b79f4c9a2522b224d1d101e8005f69c",
+  "swe_pretrain/models/swarm_recipe.py": "b3757dc9adc7074249cd86038d90fdd26a36410568beb600db05f6521722ef3b",
+  "swe_pretrain/score.py": "3ac02e291673b9aca01cf6eebb9cfe4be07a7bf8ce6d034abee5e8e772cc1afe"
+}
