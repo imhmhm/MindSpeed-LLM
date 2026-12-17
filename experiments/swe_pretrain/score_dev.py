@@ -13,7 +13,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 import torch_npu
 
-from models import backbone
+from models import backbone, BOS, EOS, COPY
 
 
 @torch.inference_mode()
@@ -47,7 +47,9 @@ def score_document(model, ids, categories, context, plan, device, bos=1, eos=2, 
             ix = targets[offset : offset + 512] - lo + int(prepend)
             ix = torch.from_numpy(ix).to(device)
             logits = F.linear(h[ix - 1], head).float()
-            bits += F.cross_entropy(logits, inputs[ix], reduction="sum").item() / math.log(2.0)
+            # Use the upstream per-position FP32 expression, sum in FP64 on host.
+            bits += ((torch.logsumexp(logits, dim=-1) - logits.gather(1,inputs[ix,None])[:,0]) /
+                     math.log(2.0)).cpu().double().sum().item()
             if closing_logodds is not None:
                 chosen = logits[:, 2011].clone()
                 logits[:, 2011] = -torch.inf
@@ -96,10 +98,16 @@ def main():
                 if k.startswith("backbone.")
             }
         )
-        bos, eos = 1, 2
+        bos, eos = (None if COPY else BOS), EOS
         model.to(device=device, dtype=torch.bfloat16).eval()
     del state
     meta = json.loads((a.dev / "ready.json").read_text())
+    if a.arm != "published":
+        if meta.get("kind","ailab") != ("copy" if COPY else "ailab"):
+            raise ValueError("Wrong Dev tokenizer")
+        recipe = json.loads((a.checkpoint.parents[2] / "recipe.json").read_text())
+        if recipe["arm"] != a.arm or recipe["train"]["tokenizer_sha256"] != meta["tokenizer_sha256"]:
+            raise ValueError("Wrong model or tokenizer for this checkpoint")
     docs = [json.loads(s) for s in (a.dev / "docs.jsonl").read_text().splitlines()]
     ids = np.memmap(a.dev / "ids.u16", dtype="<u2", mode="r")
     cats = np.memmap(a.dev / "cats.u8", dtype="u1", mode="r")
@@ -141,6 +149,7 @@ def main():
             N=len(rows),
             argument_bytes=nbytes,
             context=a.context,
+            evaluation_view=meta.get("view","legacy"),
             tokenizer_sha256=meta["tokenizer_sha256"],
         )
         if a.closing:

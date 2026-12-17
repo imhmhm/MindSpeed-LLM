@@ -36,7 +36,11 @@ def setup(directory):
     # Only the archive path retains those typed values. The deployed HF protocol is unchanged.
     check = "fn.arguments is not mapping"
     assert source.count(check) == 1
-    archive_template = env.from_string(source.replace(check, "fn.arguments is undefined"))
+    # Preserve every archived declaration, including duplicate names, without
+    # weakening the tokenizer's online tool validation.
+    archive = source.replace(check, "fn.arguments is undefined")
+    archive = archive.replace(" or fn.name in ns.names %}", " %}")
+    archive_template = env.from_string(archive)
     pieces = [
         (bytes([int(tok.id_to_piece(i)[3:5], 16)]) if tok.is_byte(i) else tok.id_to_piece(i).encode())
         for i in range(tok.vocab_size())

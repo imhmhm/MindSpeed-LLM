@@ -19,9 +19,9 @@ def role_weights(progress):
     ]
 
 
-def valid_categories(ids, targets, categories):
+def valid_categories(ids, targets, categories, bos=1, eos=2):
     """The author masks either side of EOS, ineligible targets and the row's last prediction."""
-    invalid = (ids == 2) | (targets == 2) | (targets == 1)
+    invalid = (ids == eos) | (targets == eos) | (targets == bos)
     invalid[-1] = True
     return categories.masked_fill(invalid, 9)
 
@@ -72,3 +72,31 @@ def conjugate_map(model_path):
         if phi[i] == -1 and re.fullmatch(rb"(?:[\r\n]+ *)?[0-9]{1,6}\t", s):
             phi[i] = pieces.get(b"\\n", -1)
     return phi
+
+
+def surface_maps(pieces, size):
+    """RFC 8259 raw/escaped pairs, second escapes and cat -n line prefixes."""
+    import re
+    import numpy as np
+    phi = np.full(size, -1, dtype=np.int64)
+    canon = np.arange(size, dtype=np.int64)
+    links = {}
+    for s, i in pieces.items():
+        b = s.replace(b'\\', b'\\\\').replace(b'"', b'\\"').replace(b'\n', b'\\n').replace(b'\r', b'\\r').replace(b'\t', b'\\t')
+        if b != s and b in pieces:
+            links[i] = pieces[b]
+    targets = set(links.values())
+    for i, j in sorted(links.items()):
+        if i not in targets and phi[i] == phi[j] == -1:
+            phi[i], phi[j], canon[j] = j, i, i
+    for i, j in sorted(links.items()):
+        if i in targets:
+            if phi[j] == -1:
+                phi[j] = i
+            canon[j] = canon[i]
+    for s, i in pieces.items():
+        if re.match(rb"^(?:[\r\n]+ *)?[0-9]{1,6}\t$", s):
+            canon[i] = pieces.get(b"\n", i)
+            if phi[i] == -1:
+                phi[i] = pieces.get(b"\\n", -1)
+    return phi, canon

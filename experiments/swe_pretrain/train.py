@@ -1,6 +1,5 @@
 """Native MindSpeed/Megatron DP pretraining on the packed SWE token/category stream."""
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,49 +14,18 @@ from megatron.core.enums import ModelType
 from megatron.core.transformer.module import MegatronModule
 from megatron.training.arguments import core_transformer_config_from_args
 from mindspeed_llm.training.training import pretrain
-from models import backbone, initialize, weighted_ce
+from models import backbone, initialize, weighted_ce, BOS, EOS, VOCAB
+from packed import Packed
 from objective import role_weights, auxiliary_scale, conjugate_map, valid_categories
 from auxiliary import Horizon
 
 
-class Packed(torch.utils.data.Dataset):
-    def __init__(self, folder, length):
-        meta = json.loads((folder / "ready.json").read_text())
-        assert (
-            meta["tokenizer_sha256"]
-            == hashlib.sha256(
-                (Path(get_args().tokenizer_name_or_path) / "tokenizer.model").read_bytes()
-            ).hexdigest()
-        )
-        assert (
-            meta["template_sha256"]
-            == hashlib.sha256(
-                (Path(get_args().tokenizer_name_or_path) / "chat_template.jinja").read_bytes()
-            ).hexdigest()
-        )
-        self.meta = meta
-        self.ids = np.memmap(folder / "ids.u16", dtype="<u2", mode="r")
-        self.cats = np.memmap(folder / "cats.u8", dtype="u1", mode="r")
-        assert len(self.ids) == len(self.cats) == meta["tokens"]
-        self.length = length
-
-    def __len__(self):
-        return (len(self.ids) - 1) // self.length
-
-    def __getitem__(self, i):
-        a = int(i) * self.length
-        b = a + self.length
-        return dict(
-            ids=torch.from_numpy(self.ids[a:b].astype("int64")),
-            targets=torch.from_numpy(self.ids[a + 1 : b + 1].astype("int64")),
-            cats=torch.from_numpy(self.cats[a + 1 : b + 1].copy()),
-        )
-
-
 def datasets(counts):
     args = get_args()
-    train = Packed(Path(args.data_path[0]).parent, args.seq_length)
-    valid = Packed(Path(os.environ["SWE_DEV"]), args.seq_length)
+    tokenizer = Path(args.tokenizer_name_or_path)
+    train = Packed(Path(args.data_path[0]).parent, args.seq_length, tokenizer,
+                   os.environ.get("SWE_MANIFEST","ready.json"), args.global_batch_size)
+    valid = Packed(Path(os.environ["SWE_DEV"]), args.seq_length, tokenizer)
     if len(train) < counts[0]:
         raise ValueError(f"Short training stream: {len(train)} < {counts[0]}")
     if torch.distributed.get_rank() == 0:
@@ -78,9 +46,7 @@ def datasets(counts):
         manifest = Path(os.environ["SWE_SAVE"]) / "recipe.json"
         if manifest.exists():
             if json.loads(manifest.read_text()) != signature:
-                raise ValueError(
-                    "Checkpoint directory belongs to a different SWE recipe or training stream"
-                )
+                raise ValueError("Checkpoint directory belongs to a different SWE recipe or training stream")
         else:
             manifest.write_text(json.dumps(signature, indent=2))
     return train, valid, None
@@ -118,7 +84,12 @@ class SWEModel(MegatronModule):
         if self.auxiliary:
             generator = torch.Generator().manual_seed(args.seed + 3030)
             self.horizons = torch.nn.ModuleList(Horizon(512, k, generator) for k in (2, 3))
-            pairs = conjugate_map(Path(args.tokenizer_name_or_path) / "tokenizer.model")
+            tok = Path(args.tokenizer_name_or_path)
+            if os.environ.get("SWE_REV") == "r2":
+                pairs = np.load(tok / "conjugates.npy",allow_pickle=False)
+                assert pairs.shape == (VOCAB,) and pairs.min() >= -1 and pairs.max() < VOCAB
+            else:
+                pairs = conjugate_map(tok / "tokenizer.model")
             self.register_buffer("conjugates", torch.tensor(pairs), persistent=False)
 
     def set_input_tensor(self, tensor):
@@ -143,14 +114,14 @@ class SWEModel(MegatronModule):
         targets = targets[0]
         cats = cats[0].long()
         # Reset at BOS markers written by the packer, even for fragments beginning midway through a session.
-        start = (ids[1:] == 1).nonzero().flatten() + 1
+        start = (ids[1:] == BOS).nonzero().flatten() + 1
         cu = torch.cat((ids.new_zeros(1), start, ids.new_tensor([len(ids)]))).int()
         h = self.backbone.hidden(ids, cu)
         if self.training and torch.is_grad_enabled():
             assert h.requires_grad, "Hidden states detached inside the published inference code"
         head = self.backbone.lm_head.weight
         table = torch.tensor(role_weights(progress), device=ids.device, dtype=torch.float32)
-        cats = valid_categories(ids, targets, cats)
+        cats = valid_categories(ids, targets, cats, BOS, EOS)
         w = table[cats]
         h = h.to(head.dtype)
         if not self.auxiliary:
@@ -183,7 +154,7 @@ def provider(pre_process=True, post_process=True, **kwargs):
         == 1
     )
     assert args.micro_batch_size == 1 and args.global_batch_size == ps.get_data_parallel_world_size()
-    assert not args.calculate_per_token_loss and get_tokenizer().vocab_size in (64509, 64512)
+    assert not args.calculate_per_token_loss and get_tokenizer().vocab_size in (VOCAB, (VOCAB+127)//128*128)
     return SWEModel(core_transformer_config_from_args(args))
 
 
@@ -191,7 +162,7 @@ def loss_func(pair):
     all_pairs = pair.detach().clone()
     group = ps.get_data_parallel_group()
     torch.distributed.all_reduce(all_pairs, group=group)
-    denominator = all_pairs[1].clamp_min(1e-12)
+    denominator = all_pairs[1].clamp_min(float(ps.get_data_parallel_world_size()))
     # Megatron averages DP gradients. The two-return schedule does not integerize soft weights.
     world = ps.get_data_parallel_world_size()
     loss = pair[0] * world / denominator

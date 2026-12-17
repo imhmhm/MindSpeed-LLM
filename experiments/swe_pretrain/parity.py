@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import torch
 import torch_npu
-from models import backbone, initialize, weighted_ce, gqa
+from models import backbone, initialize, weighted_ce, gqa, VOCAB
 from objective import role_weights
 
 
@@ -16,8 +16,8 @@ def main():
     p.add_argument("out", type=Path)
     args = p.parse_args()
     torch.manual_seed(3668)
-    ids = torch.randint(64509, (319,))
-    targets = torch.randint(64509, (319,))
+    ids = torch.randint(VOCAB, (319,))
+    targets = torch.randint(VOCAB, (319,))
     cu = torch.tensor([0, 43, 319], dtype=torch.int32)
     w = torch.tensor(role_weights(0.84))[torch.arange(len(ids)) % 10]
     rows = {}
@@ -59,7 +59,7 @@ def main():
         drift = rel(hn.detach().cpu(), h.detach())
         gradient = (sqerr / norm) ** 0.5
         rows[name] = dict(
-            non_embedding=sum(p.numel() for p in model.parameters()) - 2 * 64509 * 512,
+            non_embedding=sum(p.numel() for p in model.parameters()) - 2 * VOCAB * 512,
             hidden_l2=drift,
             weighted_ce_cpu=float(a),
             weighted_ce_npu=float(b),

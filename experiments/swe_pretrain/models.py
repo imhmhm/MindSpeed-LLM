@@ -11,7 +11,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-VOCAB = 64509
+COPY = os.environ.get("SWE_TOKENIZER", "ailab") == "copy"
+VOCAB, BOS, EOS, EOT = (32768, 32754, 32755, 32758) if COPY else (64509, 1, 2, 340)
 
 
 @lru_cache
@@ -259,9 +260,9 @@ def backbone(name, *, optimized=True, published_config=None):
         kv_heads=2,
         head_dim=64,
         vocab=VOCAB,
-        bos_id=1,
-        eos_id=2,
-        eot_id=340,
+        bos_id=BOS,
+        eos_id=EOS,
+        eot_id=EOT,
         loop_num_passes=1,
     )
     model = impl.Inkling2Mini(config)
