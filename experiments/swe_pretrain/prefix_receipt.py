@@ -65,7 +65,7 @@ if __name__ == "__main__":
     p.add_argument("packed", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--source-order", type=Path)
-    p.add_argument("--steps", type=int, default=1069)
+    p.add_argument("--steps", type=int, required=True)
     p.add_argument("--length", type=int, default=32768)
     p.add_argument("--global-batch", type=int, default=8)
     a = p.parse_args()

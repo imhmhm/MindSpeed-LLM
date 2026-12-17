@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import numpy as np
 
+TIERS = {"0.4B": 400_000_000, "2B": 2_000_000_000, "20B": 20_000_000_000, "100B": 100_000_000_000}
+
 STEP = re.compile(
     r"iteration\s+(\d+)/\s*(\d+)\s*\|.*?elapsed time per iteration \(ms\): ([\d.]+).*?global batch size:\s*(\d+).*?number of skipped iterations:\s*(\d+).*?number of nan iterations:\s*(\d+)"
 )
@@ -63,8 +65,10 @@ def summarize(path, require_probe):
             reported_train_seconds=reported_seconds,
             all_steps_tokens_s_npu=last_step * length / reported_seconds,
             warmup_seconds=sum(steps[i][0] for i in range(1, 21)) / 1000,
-            rank0_first_step_peak_mib=[float(x) for x in re.findall(r"max allocated: ([\d.]+)", log)][:1],
-            estimated_train_hours={str(b): b * 1e9 / (8 * v * 3600) for b in (0.28, 2.6, 62.884675584)},
+            rank0_first_step_peak_mib=[float(x) for x in re.findall(r"max allocated: ([\d.]+)", log)][
+                :1
+            ],
+            estimated_train_hours={k: n / (8 * v * 3600) for k, n in TIERS.items()},
         )
     return r
 
@@ -82,53 +86,50 @@ def main():
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(res, indent=2))
     temp.replace(path)
-    csv_path = a.folder / "cost_matrix.csv"
-    budgets = [("local_pair", 280231936), ("architecture_table_nominal", 2600000000), ("author_copytiktok_full", 62884675584)]
-    native = a.folder / "full_pass_estimate.json"
-    if native.is_file():
-        budgets.append(("estimated_ailab_full", json.loads(native.read_text())["estimated_full_ailab_tokens"]))
     census = a.folder / "full_pass_exact.json"
-    if census.is_file():
-        exact_tokens = json.loads(census.read_text())["exact_full_native_tokens"]
-        if exact_tokens is not None:
-            budgets.append(("exact_ailab_full", exact_tokens))
+    if not census.exists():
+        census = a.folder.parent / "full_pass_exact.json"
+    native = json.loads(census.read_text())["exact_full_native_tokens"] if census.is_file() else None
+    write_matrix(a.folder / "cost_matrix.csv", res, native)
+
+
+def write_matrix(csv_path, res, native):
+    budgets = dict(TIERS)
+    if native:
+        budgets["ailab_one_pass"] = native
     with csv_path.with_suffix(".tmp").open("w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
             (
                 "job",
                 "data_budget",
-                "tokens",
+                "target_tokens",
                 "npu",
-                "tokens_s_npu_8npu_measured",
+                "all_steps_tokens_s_npu_8npu",
                 "efficiency",
                 "train_hours",
-                "ideal_hours",
+                "npu_hours",
                 "basis",
             )
         )
         for name, metrics in res.items():
-            if not metrics.get("valid") or not (name.startswith("bench_") or name.endswith("_21mix")):
+            if not metrics.get("valid") or not name.endswith("_21mix"):
                 continue
-            speed = metrics["tokens_s_npu"]
-            for budget, tokens in budgets:
+            speed = metrics["all_steps_tokens_s_npu"]
+            for label, tokens in budgets.items():
                 for npu, efficiency in ((8, 1.0), (16, 0.95), (32, 0.90), (64, 0.85), (128, 0.80)):
-                    ideal = tokens / (speed * npu * 3600)
+                    hours = tokens / (speed * npu * 3600 * efficiency)
                     writer.writerow(
                         (
                             name,
-                            budget,
+                            label,
                             tokens,
                             npu,
                             round(speed, 2),
                             efficiency,
-                            round(ideal / efficiency, 4),
-                            round(ideal, 4),
-                            (
-                                "8-NPU extrapolation"
-                                if npu == 8
-                                else "protocol planning efficiency; unmeasured"
-                            ),
+                            round(hours, 4),
+                            round(hours * npu, 3),
+                            "8-NPU extrapolation" if npu == 8 else "unmeasured, recalibrate batch",
                         )
                     )
     csv_path.with_suffix(".tmp").replace(csv_path)

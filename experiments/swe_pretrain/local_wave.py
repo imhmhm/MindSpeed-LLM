@@ -4,13 +4,14 @@ import argparse
 import fcntl
 import json
 import math
+import hashlib
 import os
 from pathlib import Path
 import subprocess
 import sys
-import time
 
-from timings import summarize
+from prefix_receipt import account
+from timings import summarize, write_matrix
 
 HERE = Path(__file__).resolve().parent
 FRAMEWORK = HERE.parents[1]
@@ -55,7 +56,7 @@ def evaluate(arm, checkpoint, name, env, results, port):
     )
 
 
-def train(arm, label, data, steps, env, results, saves, port):
+def train(arm, label, data, steps, env, results, saves, port, seed):
     folder = saves / label
     final = get_checkpoint(folder, steps)
     if not final:
@@ -67,18 +68,10 @@ def train(arm, label, data, steps, env, results, saves, port):
             "seq-length=32768",
             f"dataset_name={data}",
             f"train-iters={steps}",
+            f"seed={seed}",
             "save-interval=250",
             f"eval-interval={steps}",
         ]
-        # Actually reload the model/Adam/RNG state after the first checkpoint of the 21-source d2 arm.
-        if (
-            label == "screen_d2_21mix"
-            and steps > 250
-            and not (folder / "latest_checkpointed_iteration.txt").exists()
-        ):
-            run(argv + ["exit-interval=250"], results / (label + ".log"), cfg)
-            if not get_checkpoint(folder, 250):
-                raise RuntimeError("Scheduled resume check did not produce iteration 250")
         run(argv, results / (label + ".log"), cfg)
         final = get_checkpoint(folder, steps)
     if not final:
@@ -90,16 +83,24 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
     parser.add_argument("--data", type=Path, default=Path("/cache/swe22"))
+    parser.add_argument("--tier", choices=("400m", "2b"), default="400m")
+    parser.add_argument("--seed", type=int, choices=(3668, 3669), default=3668)
+    parser.add_argument("--dataset", default="mix_screen")
+    parser.add_argument("--source-order", type=Path, required=True)
+    parser.add_argument("--plan-only", action="store_true")
     args = parser.parse_args()
     root = args.root.resolve()
-    results = root / "results/swe_pretrain"
-    saves = root / "checkpoints/swe22"
-    lock = (results / "quality.lock").open("w")
+    assets = root / "results/swe_pretrain"
+    tag = f"ailab_{args.tier}_s{args.seed}"
+    results = assets / tag
+    saves = root / "checkpoints/swe22" / tag
+    lock = (assets / "quality.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    args.data = args.data.resolve()
     env = dict(
         os.environ,
         SWE_UPSTREAM=str((root.parent / "hf_data/swe_pretrain_20261214/upstream").resolve()),
-        SWE_ASSETS=str(results),
+        SWE_ASSETS=str(assets),
         SWE_DATA=str(args.data),
         SWE_DEV=str(args.data / "dev"),
         MA_NUM_GPUS="8",
@@ -112,59 +113,62 @@ def main():
         PYTHONPATH=os.pathsep.join([str(FRAMEWORK), str(HERE), os.environ.get("PYTHONPATH", "")]),
     )
     arms = ("d2", "inkling")
+    # Budget in training positions. The 22.8M backbone size never enters this calculation.
+    target = {"400m": 400_000_000, "2b": 2_000_000_000}[args.tier]
+    steps = math.ceil(target / (8 * 32768))
+    total = steps * 8 * 32768
+    packed = args.data / "ml_data__ailab_swe_v1" / args.dataset
+    for folder in (packed, args.data / "dev"):
+        manifest = json.loads((folder / "ready.json").read_text())
+        if manifest["rejected"] or (folder == packed and manifest["tokens"] <= total):
+            raise ValueError(f"Insufficient or rejected data for {tag} in {folder}")
+        for name, digest in manifest["streams_sha256"].items():
+            with (folder / name).open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                    raise ValueError(f"Changed stream: {folder / name}")
+    prefix = account(packed, args.source_order, steps, 32768, 8)
+    if len(prefix["unique_session_positions_by_source"]) != 21:
+        raise ValueError("Expected a 21-source mix")
     probes = {}
     for arm in arms:
-        label = f"bench_{arm}_swarm_32k"
-        while not get_checkpoint(saves / label, 120):
-            log = results / (label + ".log")
-            if log.exists() and "ChildFailedError:" in log.read_text(errors="replace"):
-                raise RuntimeError(f"Benchmark failed: {label}")
-            time.sleep(10)
-        probes[arm] = summarize(results / (label + ".log"), True)
-        if not probes[arm].get("valid"):
-            raise RuntimeError(f"Invalid throughput gate for {arm}")
-    # Nominal ~0.28B vs full one-pass. Keep paired compute within the team's local window.
-    tokens_per_step = 8 * 32768
-    max_hours = 36
-    pair_seconds_per_token = sum(1 / (8 * p["tokens_s_npu"]) for p in probes.values())
-    steps = min(
-        math.ceil(0.28e9 / tokens_per_step),
-        int(0.85 * max_hours * 3600 / (pair_seconds_per_token * tokens_per_step)),
-    )
-    if steps < 120:
-        raise ValueError("Measured speed does not support a useful local comparison")
-    total = steps * tokens_per_step
+        probe = summarize(assets / f"screen_{arm}_21mix.log", True)
+        if not probe.get("valid") or probe["seq"] != 32768 or probe["GBS"] != 8:
+            raise RuntimeError(f"Invalid 21-source throughput gate for {arm}")
+        probes[arm] = probe
+    hours = {k: total / (8 * p["all_steps_tokens_s_npu"] * 3600) for k, p in probes.items()}
+    if sum(hours.values()) > 0.85 * 36:
+        raise ValueError("Pair exceeds the local time allowance. Do not truncate a tier.")
+    native = json.loads((assets / "full_pass_exact.json").read_text())["exact_full_native_tokens"]
     budget = dict(
+        tier=args.tier,
+        target_tokens_per_arm=target,
         steps=steps,
         tokens_per_arm=total,
-        target="21-source mix",
+        tokenizer="ailab_v1",
+        seed=args.seed,
+        dataset=args.dataset,
+        source_order_sha256=hashlib.sha256(args.source_order.read_bytes()).hexdigest(),
+        train_hours_per_arm=hours,
+        full_native_tokens=native,
         measured=probes,
-        train_hours_per_arm={k: total / (8 * p["tokens_s_npu"] * 3600) for k, p in probes.items()},
-        full_nominal_hours_per_arm={
-            k: 62884675584 / (8 * p["tokens_s_npu"] * 3600) for k, p in probes.items()
-        },
     )
-    (results / "budget.json").write_text(json.dumps(budget, indent=2))
-    print("Budget", budget["train_hours_per_arm"], flush=True)
-    # Both timed runs also give an equal-31.46M Flash-only quality comparison.
+    results.mkdir(exist_ok=True)
+    for name, info in (("prefix.json", prefix), ("budget.json", budget)):
+        path = results / name
+        if path.exists() and json.loads(path.read_text()) != info:
+            raise ValueError(f"Conflicting {name} for {tag}")
+        path.write_text(json.dumps(info, indent=2) + "\n")
+    write_matrix(results / "forecast.csv", {f"screen_{k}_21mix": v for k, v in probes.items()}, native)
+    print(tag, steps, total, hours, flush=True)
+    if args.plan_only:
+        return
     for k, arm in enumerate(arms):
-        checkpoint = get_checkpoint(saves / f"bench_{arm}_swarm_32k", 120)
-        evaluate(arm, checkpoint, "score_flash31m_" + arm, env, results, 60400 + k)
-    ready = args.data / "mix_screen/ready.json"
-    if not ready.exists():
-        # While the official CPU decontamination runs, obtain a 0.28B Flash control.
-        ckpt = train("d2", "screen_d2_flash", "flash_screen", steps, env, results, saves, 60402)
-        evaluate("d2", ckpt, "score_flash_d2", env, results, 60403)
-    while not ready.exists():
-        time.sleep(20)
-    meta = json.loads(ready.read_text())
-    if meta["rejected"] or meta["tokens"] <= total:
-        raise RuntimeError(f"21-source data gate: {meta}")
-    (results / "manifests" / "mix_screen.json").write_text(json.dumps(meta, indent=2))
-    for k, arm in enumerate(arms):
-        ckpt = train(
-            arm, "screen_" + arm + "_21mix", "mix_screen", steps, env, results, saves, 60404 + 2 * k
-        )
+        label = f"screen_{arm}_21mix"
+        ckpt = train(arm, label, args.dataset, steps, env, results, saves, 60404 + 2 * k, args.seed)
+        measured = summarize(results / (label + ".log"), True)
+        if not measured.get("valid") or measured["completed_step"] != steps:
+            raise RuntimeError(f"Check training and gradient probes for {arm}")
+        run([sys.executable, str(HERE / "timings.py"), str(results)], results / "wave_timing.log", env)
         evaluate(arm, ckpt, "score_" + arm, env, results, 60405 + 2 * k)
     run(
         [
@@ -177,7 +181,6 @@ def main():
         results / "paired_dev.log",
         env,
     )
-    run([sys.executable, str(HERE / "timings.py"), str(results)], results / "wave_timing.log", env)
 
 
 if __name__ == "__main__":
