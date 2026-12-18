@@ -64,15 +64,21 @@ if __name__=='__main__':
     p.add_argument('root',type=Path)
     p.add_argument('--workers',type=int,default=132)
     p.add_argument('--copy-shards',type=int,default=80)
+    p.add_argument('--kind',choices=tuple(TAGS),
+                   help='Pack all available shards for a single tokenizer, ignoring the dual-run copy limit.')
     p.add_argument('--max-shards',type=int)
     a=p.parse_args()
     root=a.root;raw=root/'raw'
-    instances={k:Adapter(root/'hf_model'/tag,k) for k,tag in TAGS.items()}
+    instances={k:Adapter(root/'hf_model'/tag,k) for k,tag in TAGS.items() if not a.kind or k==a.kind}
     signature={n:digest(Path(__file__).with_name(n)) for n in ['stream_v2.py','data.py','restore.py']}
     signature['surface_maps']=hashlib.sha256(inspect.getsource(surface_maps).encode()).hexdigest()
     for k,adapter in instances.items():
         asset=adapter.path/'conjugates.npy'
-        np.save(asset,adapter.phi)
+        if asset.is_file():
+            if not np.array_equal(np.load(asset,allow_pickle=False),adapter.phi):
+                raise ValueError(f'Conjugate map mismatch: {asset}')
+        else:
+            np.save(asset,adapter.phi)
     while not (raw/'ready.json').is_file():
         collisions=raw/'collisions.json'
         if collisions.exists() and json.loads(collisions.read_text()):raise ValueError('Inspect overlap ledger')
@@ -83,6 +89,9 @@ if __name__=='__main__':
     shards=sorted((raw/'order').glob('*.jsonl'))
     assert len(shards)==info['shards']
     for i,shard in enumerate(shards[:a.max_shards]):
+        if a.kind:
+            jobs.append((a.kind,shard))
+            continue
         jobs.append(('ailab',shard))
         if i<a.copy_shards: jobs.append(('copy',shard))
     print('jobs',len(jobs),signature,flush=True)

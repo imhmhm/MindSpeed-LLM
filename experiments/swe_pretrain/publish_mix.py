@@ -106,6 +106,11 @@ def release(kind):
     remote=a.pfs/'ml_data'/local.name
     dest=local/'swe_pretrain_21mix'
     to=remote/dest.name
+    if kind == "copy":
+        for folder in (dest, to):
+            marker = folder / "ready.json"
+            if marker.is_file() and json.loads(marker.read_bytes())["docs"] > 65536:
+                raise ValueError(f"Refusing to replace a full CopyTikTok release with a prefix: {marker}")
     dest.mkdir(exist_ok=True)
     for child in [a.root/'hf_model'/tag,local/'swe_dev_local',local/'swe_dev_original']:
         location=a.pfs/'hf_model'/tag if child.name==tag else remote/child.name

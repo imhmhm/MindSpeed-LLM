@@ -105,3 +105,36 @@ python local_matrix.py "$EXPERIMENT_ROOT" --cache "$CACHE"
 这里的 `$PFS` 指挂载根目录，`$COMBINED` 是原版 21 路合并目录。上游快照下需带固定版本的 source_receipt.json，核验清单见 [reference_sha256.json](reference_sha256.json)。本轮还用 `audit_archive.py` 的 `--prior-census` 读取旧版全量异常清单，额外回放了所有已知非对象参数，检查顺序、内容和写入的 ID、未移位角色类别。
 
 审核通过后才使用 `local_matrix.py EXPERIMENT_ROOT`。本机队列在 `results/swe_pretrain/r2` 读取精度回执，按 0.4B 单种子、2B 双种子运行。每个 0.4B 组合先取 20 步预热和 100 步实测，按原日程的 120 步断点续训。训练结果和原文评分的目录由词表、结构、档位及种子分开命名。
+
+## CopyTikTok 全量与会话配对
+
+初次构建的 CopyTikTok 前四组用于旧版 2B 实验。两套词表都已发布前缀时，可以在独立的本机暂存目录扩展 CopyTikTok。下列命令不启动训练。先将经校验的原始索引目录、词表及两个 Dev 目录链接到暂存区，保留原来的训练路径。上文的初次发布命令仅供空目录使用。
+
+```bash
+export PYTHONPATH="$PWD/../..:$PWD:$PYTHONPATH"
+tag=ml_data__copytiktok_swe_r2
+stage="$CACHE/copy_full_v1"
+out="$RESULTS/copy_full_v1"
+mkdir -p "$stage/$tag" "$out"
+ln -s "$CACHE/raw" "$stage/raw"
+ln -s "$CACHE/hf_model" "$stage/hf_model"
+for sub in swe_dev_local swe_dev_original; do
+    ln -s "$CACHE/$tag/$sub" "$stage/$tag/$sub"
+done
+python pack_mix.py "$stage" --kind copy --workers 76
+python extend_copy_release.py "$stage" "$PFS/ml_data" "$PFS/ml_data" "$out" --workers 5 --io-workers 7
+python paired_budget.py "$stage" "$PFS/ml_data" "$out/budgets.json"
+python audit_indexed.py "$stage/$tag" "$CACHE" "$out/native_audit.json" --expected "$RESULTS/prefixes.json"
+```
+
+完整发布要逐文件核验已有和新增的分片。校验顺序、21 路来源统计、训练及 Dev 文件后才更新全量标记。读取全量前核对 `verified.json` 中的两份清单哈希。旧训练继续使用 `prefix_2b.json` 和 `indexed_prefix_2b.json`。中断后可在同一暂存目录继续分词与发布。云上 AILab 全量入口保持原样。
+
+本机通过两套分词结果的会话 ID、仓库、来源及顺序做配对。以 CopyTikTok 预算内最后一条完整会话为界，在各自词表中累加 token，按每步 262,144 个位置向上取整。填充区和越界目标的权重为零。完整数据按一遍计算。按会话对齐后，更新步数和计算量会不同。
+
+```bash
+python paired_budget.py "$CACHE" "$CACHE" "$out/short.json" --short
+python audit_paired.py "$CACHE" "$out/paired_audit.json"
+python local_matrix.py "$EXPERIMENT_ROOT" --cache "$CACHE" --plan-only "$out/queue_preview.json"
+```
+
+`audit_paired.py` 需要本机两种格式的训练前缀和验证集。已经生成 `plan.json` 的历史实验保持原预算，未启动的作业按上一步生成的会话预算运行。续训命令和原来相同，队列记录在 `matched_queue.json`。训练状态和全部原文 Dev 评分均已落盘的任务会跳过。只有同一词表、种子、步数及会话边界的两组结构才生成配对比较。

@@ -74,7 +74,10 @@ if __name__=='__main__':
     p.add_argument('cache',type=Path)
     p.add_argument('output',type=Path)
     a=p.parse_args()
-    result={k:audit(k,'prefix_2b.json' if k=='ailab' else 'ready.json',a.cache) for k in TAGS}
+    result = {}
+    for kind, tag in TAGS.items():
+        prefix = a.cache / ("ml_data__" + tag) / "swe_pretrain_21mix" / "prefix_2b.json"
+        result[kind] = audit(kind, prefix.name if prefix.is_file() else "ready.json", a.cache)
     assert result['ailab']['sessions_hash']==result['copy']['sessions_hash']
     a.output.write_text(json.dumps(result,indent=2))
     print('Verified independent prefixes, source accounting and shard boundaries')

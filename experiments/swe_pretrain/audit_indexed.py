@@ -84,7 +84,7 @@ def run(base, assets, output, expected, quick=False):
         stats.update(steps=len(full) // world, padding=len(full) * SEQ - full.total)
         report["tail"][world] = stats
     if not quick:
-        marker = "prefix_2b.json" if name == "ailab" else "ready.json"
+        marker = "prefix_2b.json" if (folder / "indexed_prefix_2b.json").exists() else "ready.json"
         short, _ = make_datasets(folder, tok, SEQ, 8, marker)
         raw = Packed(base / "swe_pretrain_21mix", SEQ, tok, marker, 8)
         for rank in range(8):
