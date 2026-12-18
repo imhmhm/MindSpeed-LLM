@@ -42,6 +42,46 @@
 
 训练时以目标 token 最后一个字节归类。0 至 8 类依次为普通上下文、系统、用户、思考、回答、调用外壳、新参数、已见参数、复制来源。第 9 类只作无效位置。MTP 和共轭目标只参与训练。评测按官方字符偏移生成独立工具参数掩码，使用半窗重叠、前一位置预测和 FP32 logsumexp，汇总总 bits 除以总参数字节。原始四组训练均为 AdamW 基座对照，未复刻作者全部优化器、按时间采样和权重平均策略。
 
+## 2026-12-18 双字段 IndexedDataset
+
+原作业与在跑的本机队列继续使用 `SWE_DATA_FORMAT=packed`。在相同的 WiseMLOps 入口设置 `SWE_DATA_FORMAT=indexed` 即可启用原生索引。先用 `SWE_MODE=preflight` 验收，再按原流程跑 `probe` 和 `full`。默认运行名额外带 `_indexed`，两条路径分开存检查点。新路径已通过数据和启动参数检查，端到端 NPU 吞吐需要在空闲卡上单独测。
+
+相对目录为 `ml_data/ml_data__ailab_swe_r2/`。CopyTikTok 在平行目录 `ml_data__copytiktok_swe_r2` 下只有 65,536 条会话的本机前缀。
+
+| 目录 | 用法 |
+|---|---|
+| `swe_pretrain_21mix` | 已核验的 R2 训练流，含文档明细与九类标签。原作业从这里读取。 |
+| `swe_pretrain_21mix_indexed` | 新版训练集和训练期验证集，各字段都可直接用 Megatron IndexedDataset 打开。 |
+| `swe_dev_original` | 作者原始渲染的 495 条 Flash Dev，用于跨词表 AgenticBPB。 |
+| `swe_dev_local` | 同一批会话的本地模板版本，供原版训练期验证和同模板评分。 |
+| `swe_reference` | 固定的上游模型、渲染和评分代码，附来源清单、许可证和校验信息。 |
+
+### 如何对齐两个字段
+
+`build_indexed.py` 用本分支的 `IndexedDatasetBuilder.add_document_np_bytes` 写入标准 `.bin/.idx`。一个会话对应一个 document 和一个 sequence。已有 token 和类别按原字节写入，转换无需重新分词。108 组训练分片各有 `part-NNN_text_document` 和 `part-NNN_categories_document` 两个前缀。有效载荷分别为 uint16 与 uint8，按索引记录的 token 长度对齐。验证集用 `valid_text_document` 和 `valid_categories_document`。每个输出二进制文件的 SHA-256 都必须与对应 R2 输入相同。全量清单为 `indexed.json`，AILab 本机初选清单为 `indexed_prefix_2b.json`。
+
+`indexed_swe.py` 用两个 Megatron GPTDataset 实例共享同一份 document、sample、shuffle 索引。原混合语料已经按会话 ID 确定性混排，读取时保持顺序。标准 IndexedDataset 负责按文档取切片，GPTDataset 实现跨文档拼接。每行读取 L+1 个位置，标签与类别同时右移取目标。末尾用虚拟文档补齐，类别 9 无损失。角色权重、共轭目标、MTP、文档注意力边界及最终评分逻辑沿用 R2。直接调用普通 pretrain_gpt.py 只读文本字段会丢失这些训练语义。
+
+作者的 [数据构建脚本](https://github.com/wenhaochai/swe-pretrain/blob/3790e6bfa46cdea50c70f108475eb73aea0c4e49/data/build_splits.py#L85-L143) 先给每条会话渲染起始标记，编码时检查是否需要补 BOS，末尾再追加 EOS。[sr-49](https://github.com/wenhaochai/swe-pretrain-swarm/blob/939f4f433dc4afeb2f856befb0a0896b2762078a/sr-49/data-native-heavy-15m/recipe/train.py#L953-L998) 在换词表前记录这两个边界，再用目标词表的边界 ID 包住正文。R2 使用归档会话和固定词表，保留这套边界及角色规则。单遍顺序和按步退火沿用 R2，未引入作者基于时间的动态采样、重叠片段或在线重新拟合词表。
+
+### 重建与验收
+
+在 MindSpeed-LLM 根目录加载与训练相同的 CANN 和 Python 环境，设置 `SWE_UPSTREAM` 为固定的上游参考目录。下列示例由已经发布的本机 R2 数据生成独立的标准分片。可省去 `--remote` 只转换本机副本。每个完整 AILab 副本约占 235 GB。
+
+```bash
+export PYTHONPATH="$PWD:$PWD/experiments/swe_pretrain:${PYTHONPATH:-}"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+cd experiments/swe_pretrain
+tag=ml_data__ailab_swe_r2
+python build_indexed.py "$CACHE/$tag" --remote "$PFS/ml_data/$tag"
+python audit_indexed.py "$CACHE/$tag" "$CACHE" "$RESULTS/indexed_ailab.json" --expected "$RESULTS/prefixes.json"
+python audit_indexed.py "$PFS/ml_data/$tag" "$PFS" "$RESULTS/indexed_pfs.json" --quick
+python audit_controls.py "$DIGIT_CJK/ailab_slm" "$CACHE/hf_model/ailab_swe_r2" "$RESULTS/controls.json"
+python bench_indexed.py "$CACHE" "$RESULTS/reader_cpu.json"
+```
+
+需要独立复跑本机矩阵时，用 `python local_matrix.py "$EXPERIMENT_ROOT" --cache "$CACHE" --data-format indexed`。复用已有精度回执和 8 卡互斥锁，结果保存在 `results/swe_pretrain/r2_indexed`，检查点保存在 `checkpoints/swe22/r2_indexed`。两套词表各前 61,040 行、2,000,158,720 个训练位置与原读取器逐行一致。完整训练 Dev 行、8 个 rank 的恢复游标及 DP8 至 DP128 的末批均已核对。最终原文和本地模板评分保留各自独立的会话及字节索引。
+
 ## 本机重建
 
 以下命令在 `experiments/swe_pretrain` 下执行，环境变量指向已核对的原始快照。不要复用正在发布的输出目录。先按上游 build_extra 和 build_mix 生成并核对 21 路清单。固定的原始发布和训练源码版本见 [实验说明](README.md)。

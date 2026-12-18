@@ -21,18 +21,27 @@ def check(ok, why):
         raise ValueError(why)
 
 
-def prepare(home, world, cache=None):
+def prepare(home, world, cache=None, indexed=False):
     tag = "ailab_swe_r2"
     source = home / "ml_data" / ("ml_data__" + tag)
-    train = source / "swe_pretrain_21mix"
-    release = train / "ready.json"
+    train = source / ("swe_pretrain_21mix_indexed" if indexed else "swe_pretrain_21mix")
+    release = train / ("indexed.json" if indexed else "ready.json")
     check(release.is_file(), "Full release has not passed verification. Missing " + str(release))
-    manifest_hash = digest(release)
+    info = json.loads(release.read_text())
+    if indexed:
+        check(
+            info["format"] == "megatron-swe-v1" and digest(release) == INDEXED_SHA256,
+            "Wrong indexed release",
+        )
+        m = info["train"]
+        manifest_hash = info["source_sha256"]
+    else:
+        m = info
+        manifest_hash = digest(release)
     check(
         manifest_hash == "998d4f0b69d79b9001d81c97fd448fb22138c562eefbf7f22533335cc1699043",
         "The release differs from the audited 21-source R2 epoch",
     )
-    m = json.loads(release.read_text())
     check(
         m["kind"] == "ailab" and m["docs"] == 1756559 and not m["rejected"], "Incomplete or wrong corpus"
     )
@@ -83,8 +92,19 @@ def prepare(home, world, cache=None):
         check(set(d["streams_sha256"]) == {"ids.u16", "cats.u8", "docs.jsonl"}, "Incomplete Dev split")
         for name, sha in d["streams_sha256"].items():
             check(digest(sub / name) == sha, "Invalid Dev file " + name)
+    if indexed:
+        check(
+            info["validation"] == json.loads((source / "swe_dev_local/ready.json").read_text()),
+            "Indexed validation does not match local Dev",
+        )
+        check(len(info["parts"]) == len(m["parts"]), "Missing indexed shards")
+        for item in [*info["parts"], info["valid"]]:
+            for file, meta in item["files"].items():
+                files.append((train / file, meta["size"], meta["sha256"]))
     for i, part in enumerate(m["parts"]):
         check(part["name"] == f"part-{i:03d}", "Out-of-order parts")
+        if indexed:
+            continue
         for name, width in (("ids.u16", 2), ("cats.u8", 1)):
             file = part["name"] + "." + name
             files.append((train / file, part["tokens"] * width, part["files"][file]))
@@ -92,6 +112,8 @@ def prepare(home, world, cache=None):
     def stage(task):
         f, size, sha = task
         check(f.stat().st_size == size, "Wrong size " + str(f))
+        if indexed and f.suffix == ".idx":
+            check(digest(f) == sha, "Wrong native index " + str(f))
         if not cache:
             return
         path = cache / "ml_data__ailab_swe_r2" / train.name / f.name
@@ -107,7 +129,7 @@ def prepare(home, world, cache=None):
     with ThreadPoolExecutor(max_workers=6) as pool:
         list(pool.map(stage, files))
     if cache:
-        shutil.copyfile(release, cache / "ml_data__ailab_swe_r2" / train.name / "ready.json")
+        shutil.copyfile(release, cache / "ml_data__ailab_swe_r2" / train.name / release.name)
     check(world > 0 and world <= 128, "Unsupported DP size")
     batch = world * 32768
     steps = math.ceil(m["tokens"] / batch)
@@ -121,13 +143,15 @@ def prepare(home, world, cache=None):
     )
 
 
+INDEXED_SHA256 = "7a6f7ca2643edab65b9bf2590301e2ac61336cb8617be56fc96f338a11d93e35"
 CONJUGATES = "69052f6fd6731025aa09be80f0c5e39c46d59d19642964de47f893d3c1a14141"
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("home", type=Path)
     p.add_argument("world", type=int)
     p.add_argument("--stage", type=Path)
+    p.add_argument("--indexed", action="store_true")
     a = p.parse_args()
-    plan = prepare(a.home, a.world, a.stage)
+    plan = prepare(a.home, a.world, a.stage, a.indexed)
     print(json.dumps(plan), file=sys.stderr, flush=True)
     print(plan["steps"], plan["save_interval"], plan["actual_tokens"], plan["manifest_sha256"][:12])

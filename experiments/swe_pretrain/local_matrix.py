@@ -38,14 +38,17 @@ def run_arm(kind,arm,tier,steps,seed,index):
         assert data['session_order_sha256']==json.loads(other.read_text())['session_order_sha256']
     log=folder/'train.log'
     dev=training.parent/'swe_dev_original'
-    env=dict(os.environ,SWE_ASSETS=str(cache),SWE_DATA=str(cache),SWE_DEV=str(training.parent/'swe_dev_local'),
+    env=dict(os.environ,SWE_DATA_FORMAT=a.data_format,SWE_ASSETS=str(cache),SWE_DATA=str(cache),SWE_DEV=str(training.parent/'swe_dev_local'),
              SWE_TOKENIZER=kind,SWE_ARM=arm,SWE_MANIFEST=marker,SWE_SAVE=str(save),SWE_REV='r2',
              SWE_ATTENTION='split',SWE_LOSS='swarm',MA_NUM_GPUS='8',OMP_NUM_THREADS='2',OPENBLAS_NUM_THREADS='1',
              MASTER_PORT=str(60501+index*2),SWE_UPSTREAM=str(root.parent/'hf_data/swe_pretrain_20261214/upstream'),
              PYTHONPATH=os.pathsep.join([str(FRAMEWORK),str(HERE),os.environ.get('PYTHONPATH','')]))
+    indexed=a.data_format=='indexed'
+    dataset='swe_pretrain_21mix_indexed' if indexed else 'swe_pretrain_21mix'
+    prefix='part-000_text_document' if indexed else 'part-000.ids.u16'
     cmd=['bash','wisemlops/jobs/webstudio_pretrain_ailab_swe_22m.sh',arm,
-         f'model_name={tag}',f'tokenizer_tag={tag}','dataset_name=swe_pretrain_21mix',
-         'data_prefixes_and_weights=[part-000.ids.u16]','seq-length=32768',f'train-iters={steps}',
+         f'model_name={tag}',f'tokenizer_tag={tag}',f'dataset_name={dataset}',
+         f'data_prefixes_and_weights=[{prefix}]','seq-length=32768',f'train-iters={steps}',
          f'eval-interval={steps}',f'save-interval={500 if steps<2000 else 1500}',f'seed={seed}']
     if kind=='copy':
         # No live tokenization. NullTokenizer reserves one EOD row internally.
@@ -55,9 +58,17 @@ def run_arm(kind,arm,tier,steps,seed,index):
               dev_sha256=digest(dev/'ready.json'),manifest_sha256=digest(training/marker),
               code=subprocess.check_output(['git','rev-parse','HEAD'],cwd=FRAMEWORK,text=True).strip(),
               source_hashes={n:digest(HERE/n) for n in ('train.py','models.py','objective.py','packed.py','score_dev.py','auxiliary.py')})
+    if a.data_format=='indexed':
+        manifest='indexed_prefix_2b.json' if kind=='ailab' else 'indexed.json'
+        native=training.parent/'swe_pretrain_21mix_indexed'/manifest
+        assert json.loads(native.read_text())['train']==data
+        plan.update(data_format='indexed',indexed_sha256=digest(native))
+        plan['source_hashes']['indexed_swe.py']=digest(HERE/'indexed_swe.py')
     receipt=folder/'plan.json'
     if receipt.is_file():
         prev=json.loads(receipt.read_text())
+        if a.data_format=='indexed':
+            assert prev['indexed_sha256']==plan['indexed_sha256']
         for key in ('manifest_sha256','tokenizer_sha256','dev_sha256','steps','seed','arm'):
             assert prev[key]==plan[key],key
     else:dump(receipt,plan)
@@ -88,6 +99,7 @@ if __name__=='__main__':
     p=argparse.ArgumentParser()
     p.add_argument('root',type=Path)
     p.add_argument('--cache',type=Path,default=Path('/cache/swe22_r2'))
+    p.add_argument('--data-format',choices=('packed','indexed'),default='packed')
     a=p.parse_args()
     root=a.root.resolve();cache=a.cache.resolve()
     results=root/'results/swe_pretrain/r2';saves=root/'checkpoints/swe22/r2'
@@ -96,6 +108,10 @@ if __name__=='__main__':
     while not (results/'gates.ok').is_file() or not (results/'dev_audit.json').is_file():
         time.sleep(5)
     assert json.loads((results/'role_audit.json').read_text())['category_mismatches']==0
+    if a.data_format=='indexed':
+        results=results.parent/'r2_indexed'
+        results.mkdir(exist_ok=True)
+        saves=saves.parent/'r2_indexed'
     for i,(tier,steps,seed) in enumerate([('400m',1526,3668),('2b',7630,3668),('2b',7630,3669)]):
         for j,(kind,arm) in enumerate([('copy','d2'),('ailab','d2'),('copy','inkling'),('ailab','inkling')]):
             run_arm(kind,arm,tier,steps,seed,4*i+j)

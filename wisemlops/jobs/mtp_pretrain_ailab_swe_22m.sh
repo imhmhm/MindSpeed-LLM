@@ -21,18 +21,24 @@ base="$SWE_DATA/ml_data__ailab_swe_r2"
 export SWE_DEV="$base/swe_dev_local" SWE_UPSTREAM="$base/swe_reference"
 mode=${SWE_MODE:-full}
 case "$mode" in full|probe|preflight) ;; *) exit 2 ;; esac
+export SWE_DATA_FORMAT=${SWE_DATA_FORMAT:-packed}
 stage=()
+case "$SWE_DATA_FORMAT" in
+    packed) dataset=swe_pretrain_21mix; prefix=part-000.ids.u16; suffix= ;;
+    indexed) dataset=swe_pretrain_21mix_indexed; prefix=part-000_text_document; suffix=_indexed; stage+=(--indexed) ;;
+    *) echo 'SWE_DATA_FORMAT must be packed or indexed' >&2; exit 2 ;;
+esac
 if [[ ${SWE_STAGE_CACHE:-0} == 1 ]]; then
     export SWE_DATA=/cache/inputs/swe22_r2
-    stage=(--stage "$SWE_DATA")
+    stage+=(--stage "$SWE_DATA")
 fi
 plan=$(python "$MTP_SOURCE/experiments/swe_pretrain/full_plan.py" "$MTP_DATASET_HOME" "$world" "${stage[@]}")
 read -r steps interval tokens hash <<< "$plan"
 seed=${SWE_SEED:-3668}
-run_id=${SWE_RUN_ID:-swe22_r2_${SWE_ARM}_${hash}_dp${world}_s${seed}}
+run_id=${SWE_RUN_ID:-swe22_r2${suffix}_${SWE_ARM}_${hash}_dp${world}_s${seed}}
 [[ "$run_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || exit 2
 export SWE_SAVE="$MTP_DATASET_HOME/ckpt/mcore/$run_id"
-echo "SWE arm=$SWE_ARM DP=$world GBS=$world tokens=$tokens steps=$steps checkpoint=$SWE_SAVE"
+echo "SWE arm=$SWE_ARM DP=$world GBS=$world tokens=$tokens steps=$steps checkpoint=$SWE_SAVE data_format=$SWE_DATA_FORMAT"
 if [[ "$mode" == preflight ]]; then exit 0; fi
 MTP_CODE_DIR=$(mktemp -d /cache/algorithm_swe22.XXXXXX)
 cp -a "$MTP_SOURCE/." "$MTP_CODE_DIR/"
@@ -52,8 +58,8 @@ fi
 if (( last < steps )); then
     python wisemlops/launch.py --config wisemlops/configs/ailab_swe_22m.yaml \
         mount_dataset_mtp_task="$SWE_ASSETS" mount_dataset_ml_data="$SWE_DATA" \
-        model_name=ailab_swe_r2 tokenizer_tag=ailab_swe_r2 dataset_name=swe_pretrain_21mix \
-        'data_prefixes_and_weights=[part-000.ids.u16]' \
+        model_name=ailab_swe_r2 tokenizer_tag=ailab_swe_r2 dataset_name="$dataset" \
+        "data_prefixes_and_weights=[$prefix]" \
         tensor-model-parallel-size=1 pipeline-model-parallel-size=1 context-parallel-size=1 \
         seq-length=32768 micro-batch-size=1 global-batch-size="$world" ffn-hidden-size="$width" \
         train-iters="$steps" seed="$seed" save-interval="$interval" eval-interval="$steps" \

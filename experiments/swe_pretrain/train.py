@@ -23,9 +23,22 @@ from auxiliary import Horizon
 def datasets(counts):
     args = get_args()
     tokenizer = Path(args.tokenizer_name_or_path)
-    train = Packed(Path(args.data_path[0]).parent, args.seq_length, tokenizer,
-                   os.environ.get("SWE_MANIFEST","ready.json"), args.global_batch_size)
-    valid = Packed(Path(os.environ["SWE_DEV"]), args.seq_length, tokenizer)
+    data_format = os.environ.get("SWE_DATA_FORMAT", "packed")
+    data_path = Path(args.data_path[0])
+    marker = os.environ.get("SWE_MANIFEST", "ready.json")
+    if data_format == "indexed":
+        from indexed_swe import make_datasets
+
+        if len(args.data_path) != 1 or data_path.name != "part-000_text_document":
+            raise ValueError("Expected exactly one R2 IndexedDataset prefix")
+        train, valid = make_datasets(
+            data_path.parent, tokenizer, args.seq_length, args.global_batch_size, marker
+        )
+    elif data_format == "packed":
+        train = Packed(data_path.parent, args.seq_length, tokenizer, marker, args.global_batch_size)
+        valid = Packed(Path(os.environ["SWE_DEV"]), args.seq_length, tokenizer)
+    else:
+        raise ValueError(f"Unknown SWE_DATA_FORMAT {data_format}")
     if len(train) < counts[0]:
         raise ValueError(f"Short training stream: {len(train)} < {counts[0]}")
     if torch.distributed.get_rank() == 0:
