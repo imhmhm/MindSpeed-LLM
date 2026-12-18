@@ -38,7 +38,7 @@
 - `hf_model/ailab_swe_r2/` 保存词表、JSON 工具模板、HF 配置和共轭表。工具返回按新版默认值 user_grouped 序列化。HF 导出设置 `split_special_tokens=true`，分隔符由原生 SentencePiece 识别，代码字符串中的字面量 `<s>` 不会成为文档分隔符。
 - `ml_data/ml_data__ailab_swe_r2/swe_pretrain_21mix/ready.json` 为全量发布标记。每个 part 包含小端 uint16 输入 ID、uint8 未移位角色标签和文档索引。按顺序连续读取，单条会话不会跨文件，训练行可以跨文件。索引中的 offset 是分片内 token 偏移。配套分片按 SHA-256 回读验收后才发布 ready.json。prefix_2b.json 仅供本机初选和复验。
 - `swe_dev_original/` 使用作者原文，以工具参数总 bits 除以 UTF-8 总字节数，作为跨词表对照。新 AILab 训练使用本地模板，原文本身存在模板分布差异。另看 `swe_dev_local/` 的同模板诊断。两份评测均覆盖 495 条，保留模型原本的 BOS 约定。两个分数不混排。
-- `swe_reference/` 固定上游参考、来源清单和许可证。数据处理代码用 `SWE_UPSTREAM` 读取作者版本。PFS 的 `ml_data__copytiktok_swe_r2` 只有本机 2B 所需的训练前缀和 Dev，不能作为 CopyTikTok 全量训练入口。
+- `swe_reference/` 固定上游参考、来源清单和许可证。数据处理代码用 `SWE_UPSTREAM` 读取作者版本。PFS 的 `ml_data__copytiktok_swe_r2` 也已全量发布。现有云上作业校验 AILab 的词表和发布哈希，仍按 AILab 的配置启动。
 
 训练时以目标 token 最后一个字节归类。0 至 8 类依次为普通上下文、系统、用户、思考、回答、调用外壳、新参数、已见参数、复制来源。第 9 类只作无效位置。MTP 和共轭目标只参与训练。评测按官方字符偏移生成独立工具参数掩码，使用半窗重叠、前一位置预测和 FP32 logsumexp，汇总总 bits 除以总参数字节。原始四组训练均为 AdamW 基座对照，未复刻作者全部优化器、按时间采样和权重平均策略。
 
@@ -46,7 +46,7 @@
 
 原作业与在跑的本机队列继续使用 `SWE_DATA_FORMAT=packed`。在相同的 WiseMLOps 入口设置 `SWE_DATA_FORMAT=indexed` 即可启用原生索引。先用 `SWE_MODE=preflight` 验收，再按原流程跑 `probe` 和 `full`。默认运行名额外带 `_indexed`，两条路径分开存检查点。新路径已通过数据和启动参数检查，端到端 NPU 吞吐需要在空闲卡上单独测。
 
-相对目录为 `ml_data/ml_data__ailab_swe_r2/`。CopyTikTok 在平行目录 `ml_data__copytiktok_swe_r2` 下只有 65,536 条会话的本机前缀。
+相对目录为 `ml_data/ml_data__ailab_swe_r2/`。CopyTikTok 在平行目录 `ml_data__copytiktok_swe_r2` 下使用相同的布局。两套词表均保留前 65,536 条会话的独立清单。
 
 | 目录 | 用法 |
 |---|---|
@@ -58,7 +58,7 @@
 
 ### 如何对齐两个字段
 
-`build_indexed.py` 用本分支的 `IndexedDatasetBuilder.add_document_np_bytes` 写入标准 `.bin/.idx`。一个会话对应一个 document 和一个 sequence。已有 token 和类别按原字节写入，转换无需重新分词。108 组训练分片各有 `part-NNN_text_document` 和 `part-NNN_categories_document` 两个前缀。有效载荷分别为 uint16 与 uint8，按索引记录的 token 长度对齐。验证集用 `valid_text_document` 和 `valid_categories_document`。每个输出二进制文件的 SHA-256 都必须与对应 R2 输入相同。全量清单为 `indexed.json`，AILab 本机初选清单为 `indexed_prefix_2b.json`。
+`build_indexed.py` 用本分支的 `IndexedDatasetBuilder.add_document_np_bytes` 写入标准 `.bin/.idx`。一个会话对应一个 document 和一个 sequence。已有 token 和类别按原字节写入，转换无需重新分词。108 组训练分片各有 `part-NNN_text_document` 和 `part-NNN_categories_document` 两个前缀。有效载荷分别为 uint16 与 uint8，按索引记录的 token 长度对齐。验证集用 `valid_text_document` 和 `valid_categories_document`。每个输出二进制文件的 SHA-256 都必须与对应 R2 输入相同。全量清单为 `indexed.json`，两套词表的本机初选清单为 `indexed_prefix_2b.json`。
 
 `indexed_swe.py` 用两个 Megatron GPTDataset 实例共享同一份 document、sample、shuffle 索引。原混合语料已经按会话 ID 确定性混排，读取时保持顺序。标准 IndexedDataset 负责按文档取切片，GPTDataset 实现跨文档拼接。每行读取 L+1 个位置，标签与类别同时右移取目标。末尾用虚拟文档补齐，类别 9 无损失。角色权重、共轭目标、MTP、文档注意力边界及最终评分逻辑沿用 R2。直接调用普通 pretrain_gpt.py 只读文本字段会丢失这些训练语义。
 
@@ -107,6 +107,13 @@ python local_matrix.py "$EXPERIMENT_ROOT" --cache "$CACHE"
 审核通过后才使用 `local_matrix.py EXPERIMENT_ROOT`。本机队列在 `results/swe_pretrain/r2` 读取精度回执，按 0.4B 单种子、2B 双种子运行。每个 0.4B 组合先取 20 步预热和 100 步实测，按原日程的 120 步断点续训。训练结果和原文评分的目录由词表、结构、档位及种子分开命名。
 
 ## CopyTikTok 全量与会话配对
+
+2026-12-18 已完成 108 组训练分片和 495 条 Dev 的发布。两套词表覆盖的 1,756,559 条原始会话完全一致。CopyTikTok 一遍为 62,884,999,458 个 token，以 DP8、GBS8、32K 计算为 239,888 步。AILab 一遍为 78,398,042,433 个 token，需 299,065 步。不能把全量的长度比例直接用于小档位。
+
+| CopyTikTok 清单 | SHA-256 |
+|---|---|
+| `swe_pretrain_21mix/ready.json` | `372fb8b28cb65e2166fa81ae859ed5bb812e331e419ee36ca58f7e978c302879` |
+| `swe_pretrain_21mix_indexed/indexed.json` | `4db412a474ec981d059884d3bc923d086c8aaa60555e2d18176cd673ef14dd6a` |
 
 初次构建的 CopyTikTok 前四组用于旧版 2B 实验。两套词表都已发布前缀时，可以在独立的本机暂存目录扩展 CopyTikTok。下列命令不启动训练。先将经校验的原始索引目录、词表及两个 Dev 目录链接到暂存区，保留原来的训练路径。上文的初次发布命令仅供空目录使用。
 
