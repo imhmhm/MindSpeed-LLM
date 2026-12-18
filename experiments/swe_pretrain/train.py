@@ -39,6 +39,11 @@ def datasets(counts):
         valid = Packed(Path(os.environ["SWE_DEV"]), args.seq_length, tokenizer)
     else:
         raise ValueError(f"Unknown SWE_DATA_FORMAT {data_format}")
+    if os.environ.get("SWE_PAIRED_PREFIX"):
+        from paired_budget import PairedPrefix
+
+        limit = json.loads(os.environ["SWE_PAIRED_PREFIX"])
+        train = PairedPrefix(train, limit, args.seq_length, args.global_batch_size, args.train_iters)
     if len(train) < counts[0]:
         raise ValueError(f"Short training stream: {len(train)} < {counts[0]}")
     if torch.distributed.get_rank() == 0:
