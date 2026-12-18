@@ -145,3 +145,38 @@ python local_matrix.py "$EXPERIMENT_ROOT" --cache "$CACHE" --plan-only "$out/que
 ```
 
 `audit_paired.py` 需要本机两种格式的训练前缀和验证集。已经生成 `plan.json` 的历史实验保持原预算，未启动的作业按上一步生成的会话预算运行。续训命令和原来相同，队列记录在 `matched_queue.json`。训练状态和全部原文 Dev 评分均已落盘的任务会跳过。只有同一词表、种子、步数及会话边界的两组结构才生成配对比较。
+
+## R3 本机等会话复验
+
+R3 已接管后续任务。保留 R2 输出和未修改的历史计划，使用独立的 `results/swe_pretrain/r3` 及 `checkpoints/swe22/r3`。在运行中的机器上先查看 `status.json` 和 `matrix.log`。下面的启动命令适用于新机器或调度器停止之后的续跑。
+
+```bash
+export PYTHONPATH="$PWD/../..:$PWD:$PYTHONPATH"
+export SWE_UPSTREAM="${SWE_UPSTREAM:-$EXPERIMENT_ROOT/../hf_data/swe_pretrain_20261214/upstream}"
+CACHE=${CACHE:-/cache/swe22_r2}
+v="$EXPERIMENT_ROOT/results/swe_pretrain/r3"
+mkdir -p "$v/audit" "$v/logs"
+for tokenizer in copy ailab; do
+    SWE_TOKENIZER="$tokenizer" python r3_audit.py "$v/audit/cpu_$tokenizer.json"
+    SWE_TOKENIZER="$tokenizer" python r3_host_test.py "$v/audit/host_$tokenizer.json" --cache "$CACHE"
+done
+python r3_dryrun.py "$EXPERIMENT_ROOT" --cache "$CACHE"
+python r3_matrix.py "$EXPERIMENT_ROOT" --cache "$CACHE" --plan-only
+python -u r3_matrix.py "$EXPERIMENT_ROOT" --cache "$CACHE" >> "$v/matrix.log" 2>&1
+```
+
+此队列使用既有 R2 的前缀、审核回执和历史终点。继续同一个训练检查点时保持 8 卡和原拓扑。由 WiseMLOps 的本机入口启动所有新训练。0.4B 全部完成后按两个主干的最佳点并集生成 `shortlist.json`，不足两个点时补平均 BPB 次优点。2B 使用种子 3668 和 3669，按原文 Dev 的仓库做配对统计。阶段报告为 `analysis_400m.json` 和 `analysis_2b.json`。阶段完成前保留现行全量训练设置。
+
+首尾共享的 checkpoint 只有 `backbone.lm_head.weight`，模型按 recipe 中的输入倍率重新建立输入查表。无 MTP 保留共轭 CE 与角色权重。主线的 `muon-legacy` 只处理主干 block 内的线性层矩阵。所有词表参数、卷积核、归一化层、残差查询和训练期辅助头交给 AdamW。开跑共享与 Muon 阶段前分别执行 NPU 精度检查。出现不一致时查看对应 `logs/` 文件与 `status.json`。
+
+### 第 5 阶段单独运行
+
+在 `experiments/swe_pretrain` 下沿用以上环境变量。先用固定提交的 sr-49 训练源码核对固定步数 LR 曲线。主队列结束、分析和全量脚本复核完成后再运行 WSD。入口会先复查两档所有 cosine 的训练和评分。预览命令不会占用 NPU。
+
+```bash
+python sr49_schedule.py "$v/audit/sr49.py.txt" "$v/audit/sr49_schedule.json"
+python r3_stage5.py "$EXPERIMENT_ROOT" --cache "$CACHE"
+python -u r3_stage5.py "$EXPERIMENT_ROOT" --cache "$CACHE" --run >> "$v/logs/wsd.log" 2>&1
+```
+
+两主干分别选 AILab 的 2B 双种子平均原文 BPB 最低的优化器及峰值。对照种子 3668，相同预算、独立词表、相同 MTP。先验证前 120 步及调度器状态，再从检查点继续。训练入口在当前进程使用 sr-49 固定步数曲线，避免原生 WSD 取整和首步偏移。独立记录 `analysis_wsd.json`，报告 WSD 减 cosine 的仓库配对差。当前不切换墙钟、动态批量或原作者分片优化器。

@@ -18,6 +18,7 @@ from models import backbone, initialize, weighted_ce, BOS, EOS, VOCAB
 from packed import Packed
 from objective import role_weights, auxiliary_scale, conjugate_map, valid_categories
 from auxiliary import Horizon
+from r3_recipe import ablation, matrix_names, muon_route, share
 
 
 def datasets(counts):
@@ -61,6 +62,12 @@ def datasets(counts):
             train=train.meta,
             validation=valid.meta,
         )
+        if settings := ablation(args):
+            signature["ablation"] = settings
+            if settings["optimizer"] == "muon-legacy":
+                signature["optimization"] = "muon_legacy_adamw_cosine"
+            if settings["scheduler"] == "sr49_fixed":
+                signature["optimization"] = signature["optimization"].removesuffix("cosine") + "sr49_fixed"
         manifest = Path(os.environ["SWE_SAVE"]) / "recipe.json"
         if manifest.exists():
             if json.loads(manifest.read_text()) != signature:
@@ -76,7 +83,12 @@ class SWEModel(MegatronModule):
         args = get_args()
         self.backbone = backbone(os.environ["SWE_ARM"])
         initialize(self.backbone, args.seed)
-        self.share_embeddings_and_output_weights = False
+        settings = ablation(args) or {}
+        self.share_embeddings_and_output_weights = settings.get("tied", False)
+        self.input_scale = settings.get("input_scale", 1.0)
+        if self.share_embeddings_and_output_weights:
+            share(self.backbone, self.input_scale)
+        self.muon_names = matrix_names(self.backbone)
         self.probe_names = (
             ("embed.weight", "layers.0.ff.weight", "layers.11.down.weight", "lm_head.weight")
             if os.environ["SWE_ARM"] == "d2"
@@ -87,6 +99,8 @@ class SWEModel(MegatronModule):
                 "lm_head.weight",
             )
         )
+        if self.share_embeddings_and_output_weights:
+            self.probe_names = self.probe_names[1:]
         self.probe_grads = {}
         params = dict(self.backbone.named_parameters())
 
@@ -99,9 +113,11 @@ class SWEModel(MegatronModule):
         self.probe_handles = [params[n].register_hook(capture(n)) for n in self.probe_names]
         self.probe_started = False
         self.auxiliary = os.environ.get("SWE_LOSS", "role") == "swarm"
-        if self.auxiliary:
+        self.horizons = torch.nn.ModuleList()
+        if self.auxiliary and settings.get("mtp", True):
             generator = torch.Generator().manual_seed(args.seed + 3030)
             self.horizons = torch.nn.ModuleList(Horizon(512, k, generator) for k in (2, 3))
+        if self.auxiliary:
             tok = Path(args.tokenizer_name_or_path)
             if os.environ.get("SWE_REV") == "r2":
                 pairs = np.load(tok / "conjugates.npy",allow_pickle=False)
@@ -109,6 +125,12 @@ class SWEModel(MegatronModule):
             else:
                 pairs = conjugate_map(tok / "tokenizer.model")
             self.register_buffer("conjugates", torch.tensor(pairs), persistent=False)
+
+    def use_muon_for_parameter(self, name, param):
+        return muon_route(self.muon_names, name, param)
+
+    def shared_embedding_or_output_weight(self):
+        return self.backbone.lm_head.weight
 
     def set_input_tensor(self, tensor):
         assert tensor is None or (isinstance(tensor, list) and tensor == [None])
@@ -152,7 +174,7 @@ class SWEModel(MegatronModule):
         values = [weighted_ce(h, head, targets, w, conjugates=other, beta=0.10 * scale), w.sum()]
         for horizon, multiplier in zip(self.horizons, (0.12, 0.06)):
             if scale and self.training:
-                num, den = horizon(h, targets, cats, self.backbone.embed.weight, head)
+                num, den = horizon(h, targets, cats, self.backbone.embed.weight, head, self.input_scale)
                 values.extend((scale * multiplier * num, den))
             else:
                 # Mark the inactive heads for Megatron's per-parameter ready hooks.
@@ -214,4 +236,9 @@ if __name__ == "__main__":
     if (save / "latest_checkpointed_iteration.txt").is_file():
         sys.argv.extend(["--load", str(save), "--exit-on-missing-checkpoint"])
     datasets.is_distributed = True
+    if os.environ.get("SWE_SR49_FIXED") == "1":
+        from sr49_schedule import install
+        if os.environ.get("SWE_R3") != "1":
+            raise ValueError("The sr-49 scheduler is restricted to the R3 follow-up")
+        install()
     pretrain(datasets, provider, ModelType.encoder_or_decoder, step)

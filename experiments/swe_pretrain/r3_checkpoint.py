@@ -1,0 +1,88 @@
+"""Read a real 120-step native checkpoint before continuing each short trial."""
+
+import json
+from full_plan import check
+from local_wave import get_checkpoint
+
+
+def verify_probe(save, folder, trial, audit):
+    import torch
+
+    path = get_checkpoint(save, 120)
+    out = folder / "probe_checkpoint.json"
+    if not path:
+        check(
+            out.is_file() and json.loads(out.read_text())["trial"] == trial,
+            "Missing precision and optimizer probe receipt",
+        )
+        return
+    obj = torch.load(path, map_location="cpu", mmap=True, weights_only=False)
+    args = obj["args"]
+    recipe = json.loads((save / "recipe.json").read_text())
+    plan = json.loads((folder / "plan.json").read_text())
+    setting = recipe["ablation"]
+    state = obj["model"]
+    check(
+        obj["iteration"] == 120
+        and args.consumed_train_samples == 960
+        and obj["rng_state"]
+        and obj["opt_param_scheduler"]["num_steps"] == 960,
+        "Probe cursor or RNG mismatch",
+    )
+    wsd = trial.get("scheduler") == "sr49_fixed"
+    floor = 0.015 if wsd else 0.1
+    if wsd:
+        sched = obj["opt_param_scheduler"]
+        check(
+            sched["lr_decay_style"] == setting["scheduler"] == "sr49_fixed"
+            and sched["sr49_batch"] == 8
+            and sched["sr49_horizon"] == plan["steps"]
+            and args.lr_warmup_iters == 30,
+            "Not using fixed step sr-49",
+        )
+    check(
+        args.optimizer == trial["optimizer"] == setting["optimizer"]
+        and args.lr_decay_style == ("WSD" if wsd else "cosine")
+        and args.lr_warmup_fraction == (None if wsd else 0.02)
+        and abs(args.lr - trial["lr"]) < 1e-10
+        and abs(args.min_lr - trial["lr"] * floor) < 1e-10
+        and args.train_iters == plan["steps"] == args.lr_decay_iters,
+        "Optimizer or LR changed",
+    )
+    check(recipe["train"]["paired_prefix"] == plan["paired_prefix"], "Wrong session prefix")
+    check(
+        ("backbone.embed.weight" not in state) == trial["tied"] == setting["tied"]
+        and "backbone.lm_head.weight" in state,
+        "Incorrect vocabulary sharing",
+    )
+    check(
+        any(k.startswith("horizons.") for k in state) == trial["mtp"] == setting["mtp"],
+        "MTP architecture mismatch",
+    )
+    ref = json.loads((audit / ("cpu_" + plan["tokenizer"] + ".json")).read_text())
+    variant = "tied" if trial["tied"] else ("base" if trial["mtp"] else "nomtp")
+    expected = ref[plan["arm"]]["variants"][variant]["numel"]
+    opt = obj["optimizer"]["optimizer"]
+    counts = dict(muon=0, adamw=0)
+    seen = set()
+    for group in opt["param_groups"]:
+        is_matrix = group.get("use_muon", False)
+        key = "muon" if is_matrix else "adamw"
+        moment = (
+            "muon_buffer"
+            if is_matrix
+            else ("adamw_exp_avg" if args.optimizer == "muon-legacy" else "exp_avg")
+        )
+        for i in group["params"]:
+            check(i not in seen, "Double parameter registration")
+            seen.add(i)
+            buf = opt["state"][i][moment]
+            check(torch.isfinite(buf).all(), "Non-finite optimizer state")
+            counts[key] += buf.numel()
+    if args.optimizer == "adam":
+        expected = dict(adamw=sum(expected.values()), muon=0)
+    check(counts == expected, f"Unexpected optimizer split {counts}, expected {expected}")
+    data = dict(trial=trial, counts=counts, consumed_samples=960, iteration=120, passed=True)
+    tmp = out.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(out)

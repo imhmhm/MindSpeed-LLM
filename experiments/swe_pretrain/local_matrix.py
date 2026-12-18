@@ -48,11 +48,12 @@ def schedule(cache, results):
     return dict(budgets=pairs, jobs=jobs)
 
 
-def run_arm(kind,arm,tier,steps,seed,index,limit=None):
+def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
     tag=TAGS[kind]
-    name=f'{kind}_{arm}_{tier}_s{seed}'
+    name=trial['name'] if trial else f'{kind}_{arm}_{tier}_s{seed}'
     folder=results/name
-    folder.mkdir(exist_ok=True)
+    if not preview:
+        folder.mkdir(exist_ok=True)
     save=saves/name
     training=cache/('ml_data__'+tag)/'swe_pretrain_21mix'
     marker=prefix_marker(training)
@@ -89,7 +90,37 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None):
               dev_sha256=digest(dev/'ready.json'),manifest_sha256=digest(training/marker),
               code=subprocess.check_output(['git','rev-parse','HEAD'],cwd=FRAMEWORK,text=True).strip(),
               source_hashes={n:digest(HERE/n) for n in ('train.py','models.py','objective.py','packed.py','score_dev.py','auxiliary.py')})
-    env.pop("SWE_PAIRED_PREFIX", None)
+    wsd = trial is not None and trial.get("scheduler") == "sr49_fixed"
+    for key in ("SWE_PAIRED_PREFIX", "SWE_R3", "SWE_TIE", "SWE_MTP", "SWE_SR49_FIXED"):
+        env.pop(key, None)
+    if trial:
+        if not limit or limit["kind"] != kind:
+            raise ValueError("All new trials require a matching document cutoff")
+        env.update(SWE_R3="1", SWE_TIE=str(int(trial["tied"])), SWE_MTP=str(int(trial["mtp"])))
+        peak = trial["lr"]
+        floor = peak * 0.015 if wsd else peak / 10
+        cmd.extend([f"optimizer={trial['optimizer']}", f"lr={peak:.9f}", f"min-lr={floor:.9f}",
+                    "untie-embeddings-and-output-weights=" + str(not trial["tied"]).lower()])
+        if wsd:
+            if trial["stage"] != 5 or tier != "2b":
+                raise ValueError("Fixed-step WSD is a stage 5 comparison")
+            env["SWE_SR49_FIXED"] = "1"
+            cmd.extend(["lr-decay-style=WSD", "lr-wsd-decay-style=linear", "lr-warmup-fraction=null",
+                        "lr-warmup-iters=30", f"lr-wsd-decay-iters={round(0.78 * steps)}"])
+            plan["source_hashes"]["sr49_schedule.py"] = digest(HERE/"sr49_schedule.py")
+        if trial["optimizer"] == "muon-legacy":
+            cmd.extend(["muon-legacy-matched-adamw-rms=0.2", "muon-legacy-momentum=0.95",
+                        "muon-legacy-ns-steps=5"])
+        if arm == "inkling" and tier == "2b":
+            cmd[cmd.index("save-interval=1500")] = "save-interval=500"
+        plan["trial"] = trial
+        for path in (HERE/"r3_recipe.py", HERE/"local_matrix.py", HERE/"r3_matrix.py",
+                     FRAMEWORK/"megatron/core/optimizer/__init__.py",
+                     FRAMEWORK/"megatron/core/optimizer/muon.py",
+                     FRAMEWORK/"wisemlops/configs/ailab_swe_22m.yaml",
+                     FRAMEWORK/"wisemlops/jobs/webstudio_pretrain_ailab_swe_22m.sh"):
+            plan["source_hashes"][str(path.relative_to(FRAMEWORK))] = digest(path)
+        plan["actual_tokens"] = limit["tokens"]
     if limit:
         env["SWE_PAIRED_PREFIX"] = json.dumps(limit, sort_keys=True)
         plan.update(paired_prefix=limit, padding=steps*262144-limit["tokens"])
@@ -100,9 +131,15 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None):
         assert json.loads(native.read_text())['train']==data
         plan.update(data_format='indexed',indexed_sha256=digest(native))
         plan['source_hashes']['indexed_swe.py']=digest(HERE/'indexed_swe.py')
+    if preview:
+        return plan
     receipt=folder/'plan.json'
     if receipt.is_file():
         prev=json.loads(receipt.read_text())
+        if trial:
+            for key in ("trial","paired_prefix","command","actual_tokens","padding"):
+                if prev.get(key) != plan[key]:
+                    raise ValueError("Refusing to change started run: " + key)
         if a.data_format=='indexed':
             assert prev['indexed_sha256']==plan['indexed_sha256']
         for key in ('manifest_sha256','tokenizer_sha256','dev_sha256','steps','seed','arm'):
@@ -111,13 +148,17 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None):
     print('Arm',name,'positions',steps*262144,flush=True)
     final=get_checkpoint(save,steps)
     if not final:
-        if not (save/'latest_checkpointed_iteration.txt').exists() and tier=='400m':
+        probe = tier=='400m' or wsd
+        if not (save/'latest_checkpointed_iteration.txt').exists() and probe:
             run(cmd+['exit-interval=120','save-interval=120'],log,env)
             if not get_checkpoint(save,120): raise ValueError('Missing throughput checkpoint')
-        if tier=='400m':
+        if probe:
             m=summarize(log,True)
             if not m.get('valid'):raise ValueError('Invalid 20 + 100 timing receipt')
             dump(folder/'probe.json',m)
+        if trial and probe:
+            from r3_checkpoint import verify_probe
+            verify_probe(save, folder, trial, results/"audit")
         run(cmd,log,env)
         final=get_checkpoint(save,steps)
     stats=summarize(log,True)
@@ -147,6 +188,8 @@ if __name__=='__main__':
     if a.plan_only:
         dump(a.plan_only, queue)
         raise SystemExit(0)
+    if (root/"results/swe_pretrain/r3/owns_queue.json").exists():
+        raise SystemExit("R3 owns the matched trials. Resume with r3_matrix.py instead.")
     results.mkdir(exist_ok=True)
     lock=(results.parent/'quality.lock').open('a')
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)

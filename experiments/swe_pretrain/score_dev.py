@@ -91,6 +91,10 @@ def main():
     else:
         state = torch.load(a.checkpoint, weights_only=False, map_location="cpu")
         model = backbone(a.arm)
+        settings = json.loads((a.checkpoint.parents[2] / "recipe.json").read_text()).get("ablation", {})
+        if settings.get("tied"):
+            from r3_recipe import share
+            share(model, settings["input_scale"])
         model.load_state_dict(
             {
                 k.removeprefix("backbone."): v

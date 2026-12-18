@@ -14,6 +14,7 @@ def rel(a, b):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("out", type=Path)
+    p.add_argument("--tied", action="store_true")
     args = p.parse_args()
     torch.manual_seed(3668)
     ids = torch.randint(VOCAB, (319,))
@@ -25,6 +26,10 @@ def main():
         cpu = backbone(name, optimized=False)
         initialize(cpu, 3668)
         model = backbone(name)
+        if args.tied:
+            from r3_recipe import share, scale_for
+            for obj in (cpu, model):
+                share(obj, scale_for(name))
         model.load_state_dict(cpu.state_dict())
         model = model.npu().bfloat16()
         with torch.enable_grad():
@@ -59,7 +64,7 @@ def main():
         drift = rel(hn.detach().cpu(), h.detach())
         gradient = (sqerr / norm) ** 0.5
         rows[name] = dict(
-            non_embedding=sum(p.numel() for p in model.parameters()) - 2 * VOCAB * 512,
+            non_embedding=sum(p.numel() for p in model.parameters()) - (1 if args.tied else 2) * VOCAB * 512,
             hidden_l2=drift,
             weighted_ce_cpu=float(a),
             weighted_ce_npu=float(b),

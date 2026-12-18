@@ -19,7 +19,7 @@ class Horizon(nn.Module):
             std = gain / op.in_features**0.5
             nn.init.trunc_normal_(op.weight, 0.0, std, -3 * std, 3 * std, generator=generator)
 
-    def forward(self, h, targets, cats, embeddings, head):
+    def forward(self, h, targets, cats, embeddings, head, input_scale=1.0):
         delta = self.offset - 1
         valid = (cats != 9).unfold(0, self.offset, 1).all(-1)
         target_cats = cats[delta:]
@@ -33,6 +33,8 @@ class Horizon(nn.Module):
         parts = [F.rms_norm(hidden.float(), dims, self.input_norm.float(), 1.0e-6).to(h.dtype)]
         for k in range(delta):
             e = embeddings.detach()[targets[ix + k]]
+            if input_scale != 1.0:
+                e = e * input_scale
             parts.append(F.rms_norm(e.float(), dims, eps=1.0e-6).to(h.dtype))
         inputs = torch.cat(parts, -1)
         z = hidden + self.project(F.silu(self.gate(inputs)) * self.candidate(inputs))

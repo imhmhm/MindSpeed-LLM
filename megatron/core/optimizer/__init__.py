@@ -89,6 +89,12 @@ def _get_param_groups(
     # Muon: 2D non-bias, non-embedding/output params get their own groups (use_muon=True).
     muon_params_map = {}
     for model_chunk in model_chunks:
+        muon_filter = None
+        if use_muon:
+            inner = model_chunk
+            while hasattr(inner, "module"):
+                inner = inner.module
+            muon_filter = getattr(inner, "use_muon_for_parameter", None)
         ddp_config = model_chunk.ddp_config
         if ddp_config.use_custom_fsdp:
             named_parameters = model_chunk.optimizer_named_parameters()
@@ -141,6 +147,8 @@ def _get_param_groups(
             shape_flag = param.dim() == 2
             embedding_flag = "embedding" in name or "output_layer" in name
             muon_flag = use_muon and shape_flag and (not bias_flag) and (not embedding_flag)
+            if muon_filter is not None:
+                muon_flag = muon_flag and muon_filter(name, param)
 
             if (
                 ddp_config.use_custom_fsdp
