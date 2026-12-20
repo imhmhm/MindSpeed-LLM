@@ -2,14 +2,16 @@
 
 ## R3 云上 d2，AdamW、首尾共享、无 MTP
 
-选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，挂载 `huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B。选择下列一个 WiseMLOps 启动文件。两者沿用同一模型、学习率与数据顺序，文件名的 `mtp_` 是平台命名，模型已关闭 MTP。
+WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，挂载 `huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B。所有节点使用同一环境变量 `JOB_INDEX`，后续切换实验只改编号。
 
-| 读取格式 | 启动脚本 | 缓存子目录 |
-|---|---|---|
-| Megatron IndexedDataset | `wisemlops/jobs/mtp_pretrain_ailab_swe_22m_d2_tied_nomtp_indexed.sh` | `swe_pretrain_21mix_indexed` |
-| Packed | `wisemlops/jobs/mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh` | `swe_pretrain_21mix` |
+| 环境变量 | 读取格式 | 实验脚本 | 缓存子目录 |
+|---|---|---|---|
+| `JOB_INDEX=1` | Megatron IndexedDataset | `debug-mtp_swe-1.sh` | `swe_pretrain_21mix_indexed` |
+| `JOB_INDEX=2` | Packed | `debug-mtp_swe-2.sh` | `swe_pretrain_21mix` |
 
-**本地缓存**　两个入口的 full 和 probe 默认在每台机器先从 PFS 复制训练数据，再从 `/cache/inputs/swe22_r2/ml_data__ailab_swe_r2/` 对应子目录读取。IndexedDataset 入口固定使用 indexed，包含 108 组训练分片和一组验证分片的文本及类别双字段，共 436 个 .bin 和 .idx 文件，另有 indexed.json。两个字段共享 Megatron 样本索引。Packed 缓存 216 个训练文件与 ready.json。每种格式每台约 235 GB，建议每种至少预留 250 GB，两份缓存共存时预留 500 GB。分片逐文件校验 SHA-256，只复制缺失或不匹配的文件。日志中 `SWE cache` 显示已校验文件数、实际复制量和耗时。
+编号决定读取格式，覆盖环境中已有的 `SWE_DATA_FORMAT`。编号缺失或脚本不存在时，入口在复制数据和启动训练前退出。两组沿用同一模型、学习率与数据顺序，均关闭 MTP。原来的两个长文件名仍可用于已有作业，恢复时选择与原作业一致的格式、拓扑、种子和运行标识。
+
+**本地缓存**　两个编号的 full 和 probe 默认在每台机器先从 PFS 复制训练数据，再从 `/cache/inputs/swe22_r2/ml_data__ailab_swe_r2/` 对应子目录读取。脚本 1 固定使用 indexed，包含 108 组训练分片和一组验证分片的文本及类别双字段，共 436 个 .bin 和 .idx 文件，另有 indexed.json。两个字段共享 Megatron 样本索引。Packed 缓存 216 个训练文件与 ready.json。每种格式每台约 235 GB，建议每种至少预留 250 GB，两份缓存共存时预留 500 GB。分片逐文件校验 SHA-256，只复制缺失或不匹配的文件。日志中 `SWE cache` 显示已校验文件数、实际复制量和耗时。
 
 **数据源与恢复**　保持 `USE_OBS=0` 使用挂载的 PFS。设置 `SWE_STAGE_CACHE=0` 可直接从 PFS 训练。仅切换存储位置时保持原检查点目录。原文与本地模板终点评分、检查点仍在 PFS。两种训练格式使用独立目录，切换格式相当于启动独立实验。
 
