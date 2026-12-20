@@ -4,10 +4,11 @@ import argparse
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import shutil
 import sys
+import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -19,6 +20,22 @@ def digest(path):
 def check(ok, why):
     if not ok:
         raise ValueError(why)
+
+
+def stage_file(source, path, size, sha):
+    """Publish a verified local file atomically and return the number of bytes copied."""
+    if path.is_file() and path.stat().st_size == size and digest(path) == sha:
+        return 0
+    out = tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False)
+    temp = Path(out.name)
+    try:
+        with out, source.open("rb") as src:
+            shutil.copyfileobj(src, out, 8 << 20)
+        check(temp.stat().st_size == size and digest(temp) == sha, "Staging checksum failed " + str(source))
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+    return size
 
 
 def prepare(home, world, cache=None, indexed=False, emit_prefix=False):
@@ -42,9 +59,7 @@ def prepare(home, world, cache=None, indexed=False, emit_prefix=False):
         manifest_hash == "998d4f0b69d79b9001d81c97fd448fb22138c562eefbf7f22533335cc1699043",
         "The release differs from the audited 21-source R2 epoch",
     )
-    check(
-        m["kind"] == "ailab" and m["docs"] == 1756559 and not m["rejected"], "Incomplete or wrong corpus"
-    )
+    check(m["kind"] == "ailab" and m["docs"] == 1756559 and not m["rejected"], "Incomplete or wrong corpus")
     check(
         len(m["parts"]) == 108 and sum(m["body_categories"]) + m["docs"] == m["tokens"],
         "Unaccounted training positions",
@@ -52,8 +67,7 @@ def prepare(home, world, cache=None, indexed=False, emit_prefix=False):
     check(len(m["by_source"]) == 21 and sum(m["by_source"].values()) == m["docs"], "Source totals")
     check(sum(p["tokens"] for p in m["parts"]) == m["tokens"], "Token totals")
     check(
-        m["version"]["permutation"]
-        == "b7cab861d476a95e69a8d5ff201e4bd446cbe21b2b570ac87cd04a4168fefcb2",
+        m["version"]["permutation"] == "b7cab861d476a95e69a8d5ff201e4bd446cbe21b2b570ac87cd04a4168fefcb2",
         "Bad session order",
     )
     tok = home / "hf_model" / tag
@@ -109,27 +123,42 @@ def prepare(home, world, cache=None, indexed=False, emit_prefix=False):
             file = part["name"] + "." + name
             files.append((train / file, part["tokens"] * width, part["files"][file]))
 
+    if cache:
+        dest = cache / "ml_data__ailab_swe_r2" / train.name
+        dest.mkdir(exist_ok=True, parents=True)
+        started = time.monotonic()
+        total = sum(size for _, size, _ in files)
+        print(
+            f"SWE cache: checking {len(files)} files ({total / 1e9:.2f} GB) in {dest}",
+            file=sys.stderr,
+            flush=True,
+        )
+
     def stage(task):
         f, size, sha = task
         check(f.stat().st_size == size, "Wrong size " + str(f))
         if indexed and f.suffix == ".idx":
             check(digest(f) == sha, "Wrong native index " + str(f))
-        if not cache:
-            return
-        path = cache / "ml_data__ailab_swe_r2" / train.name / f.name
-        path.parent.mkdir(exist_ok=True, parents=True)
-        if path.is_file() and path.stat().st_size == size and digest(path) == sha:
-            return
-        temp = path.with_suffix(path.suffix + ".tmp")
-        with f.open("rb") as src, temp.open("wb") as out:
-            shutil.copyfileobj(src, out, 8 << 20)
-        check(digest(temp) == sha, "Staging checksum failed " + str(f))
-        temp.replace(path)
+        return stage_file(f, dest / f.name, size, sha) if cache else 0
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        list(pool.map(stage, files))
+        copied = 0
+        for i, amount in enumerate(pool.map(stage, files), 1):
+            copied += amount
+            if cache and (i % 20 == 0 or i == len(files)):
+                print(
+                    f"SWE cache: verified {i}/{len(files)}, copied {copied / 1e9:.2f} GB, "
+                    f"elapsed {time.monotonic() - started:.1f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
     if cache:
-        shutil.copyfile(release, cache / "ml_data__ailab_swe_r2" / train.name / release.name)
+        stage_file(
+            release,
+            dest / release.name,
+            release.stat().st_size,
+            INDEXED_SHA256 if indexed else manifest_hash,
+        )
     check(world > 0 and world <= 128, "Unsupported DP size")
     batch = world * 32768
     steps = math.ceil(m["tokens"] / batch)

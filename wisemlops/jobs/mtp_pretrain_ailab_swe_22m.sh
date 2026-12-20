@@ -40,10 +40,12 @@ case "$SWE_DATA_FORMAT" in
     indexed) dataset=swe_pretrain_21mix_indexed; prefix=part-000_text_document; suffix=_indexed; stage+=(--indexed) ;;
     *) echo 'SWE_DATA_FORMAT must be packed or indexed' >&2; exit 2 ;;
 esac
+[[ ${SWE_STAGE_CACHE:-0} =~ ^[01]$ ]] || { echo "SWE_STAGE_CACHE must be 0 or 1" >&2; exit 2; }
 if [[ ${SWE_STAGE_CACHE:-0} == 1 ]]; then
     export SWE_DATA=/cache/inputs/swe22_r2
     stage+=(--stage "$SWE_DATA")
 fi
+echo "SWE node=$rank mode=$mode stage_cache=${SWE_STAGE_CACHE:-0} train_dir=$SWE_DATA/ml_data__ailab_swe_r2/$dataset"
 if [[ "$profile" == d2_tied_nomtp ]]; then
     stage+=(--emit-prefix)
     if [[ "$mode" != preflight && "$nodes" -gt 1 ]]; then
