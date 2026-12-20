@@ -1,5 +1,34 @@
 # 22.8M SWE-PreTrain 全量作业
 
+## R3 云上 d2，AdamW、首尾共享、无 MTP
+
+选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，挂载 `huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B，启动文件为 `wisemlops/jobs/mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh`。直接使用默认环境即可在一次云上任务中完成探针、续训和最终评测。入口文件名的 `mtp_` 沿用 WiseMLOps 平台命名，辅助预测头已关闭。
+
+```bash
+bash wisemlops/jobs/mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh
+```
+
+| 项目 | 新入口配置 |
+|---|---|
+| 模型 | d2，12 层，宽度 512，FFN 680，64,509 行 AILab 词表。主干 22,798,592，单份词表 33,028,608，总计 55,827,200 个参数 |
+| 共享与损失 | 一个 lm_head 权重兼作输入，输入乘 0.45254834。关闭 +2、+3 MTP，保留角色权重、共轭 CE、dropout 和跨会话掩码 |
+| 优化器 | AdamW，β=(0.9, 0.95)，WD 0.1，梯度裁剪 1.0，BF16，种子 3668 |
+| 学习率 | 峰值 0.0012，cosine，前 2% 预热，终值 0.00012。使用与本机相同的峰值，无额外批量缩放 |
+| 数据 | AILab SWE R2 全量，21 路、1,756,559 条会话、78,398,042,433 个 token，默认 packed 直读 PFS |
+| 32 卡 | 每卡一条 32,768 token 序列，DP32，GBS32，TP=PP=CP=1，每次更新 1,048,576 个位置，一遍 74,767 步 |
+| 检查点 | 120 步探针、每 1,908 步及终点。默认写入挂载根下 `ckpt/mcore/swe22_r3_d2_tied_nomtp_adam12_998d4f0b69d7_dp32_s3668/` |
+
+**操作与验收**
+
+1. 默认 `SWE_MODE=full`。先按完整 74,767 步日程训练 120 步。各节点核验本机梯度记录，主节点检查跳步、NaN、MTP 关闭、共享表、模型权重、AdamW 状态、RNG 和第 3,840 条样本的游标。在第 21–120 步计算每卡吞吐，在 `probe.json` 写出余下预计小时，打印 `SWE verified`。同一任务从第 121 步继续。首批样本不会重读，学习率不会重置。仅测速可设置 `SWE_MODE=probe` 后另用 full 恢复。
+2. 仅预检可设 `SWE_MODE=preflight`。按平台变量 `MA_NUM_HOSTS` 与 `MA_NUM_GPUS` 推导卡数，校验 PFS 文件、词表、模板、Dev、清单和 WiseMLOps 参数。预检不启动 torchrun。使用 `SWE_DATA_FORMAT=indexed` 可以选择相同的原生索引发布，检查点目录带 `_indexed`。
+3. 中断后用同一入口、拓扑、种子及运行标识恢复。已有完整终点时跳过训练。复跑独立实验时，`SWE_RUN_ID` 作为本入口目录后缀，不要同时写同一目录。训练完成后在首节点 8 卡分别评测 `score_original/summary.json` 和 `score_local/summary.json`，以原文 495 条会话的 AgenticBPB 为主。
+4. 实际每卡吞吐记为 v，32 卡训练时间约为 74,767 × 32,768 ÷ v ÷ 3,600 小时。以本机 AILab d2 1.2e-3 有 MTP、独立词表训练全程 50,770 tokens/s/NPU 作参考，假设 32 卡保留 90% 每卡吞吐，约 14.89 小时、477 卡时。按 80%–95% 为 14.11–16.76 小时。建议预留 18 小时，另计排队和可选的整库暂存。实际以 32 卡 probe 校准。
+
+**选择依据**　0.4B 等会话初选中，AILab d2 的 3e-4、6e-4、1.2e-3 原文 BPB 为 0.950514、0.877145、0.856304。3e-4 时单独共享为 0.925090，单独去 MTP 为 0.942909，吞吐分别为 50,931、52,455 tokens/s/NPU。联合配置尚无 32 卡全量结果。GBS 从 8 增至 32，会改变更新次数。此次为独立的全量验证，沿用原来的 0.4B、2B 队列。
+
+## R2 历史云上入口
+
 分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`。在 WiseMLOps 选择本分支，挂载 `huashan_zhh_wulan_pfs`，入口使用 `wisemlops/jobs/mtp_pretrain_ailab_swe_22m.sh`。发布清单 SHA-256 前 12 位为 `998d4f0b69d7`。默认训练 22.8M 非词表参数的 d2，使用新版 AILab 严格逐位数字、广义 CJK、加 80 词的 64,509 行词表。完整训练只读一次 21 路混合语料。切换到单遍 Inkling 2 Mini 时设置 `SWE_ARM=inkling`。
 
 ## 启动与恢复

@@ -62,7 +62,10 @@ labels = torch.tensor([[71, 15, 99, 524, 285, 39, 31, 5, 62, 872, 944, t.EOS]])
 cats = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 6, 7, 8, 9]])
 report = {}
 for arm in ("d2", "inkling"):
-    for label, tied, mtp in [("base", False, True), ("nomtp", False, False), ("tied", True, True)]:
+    cases = [("base", False, True), ("nomtp", False, False), ("tied", True, True)]
+    if arm == "d2" and kind == "ailab":
+        cases.append(("tied_nomtp", True, False))
+    for label, tied, mtp in cases:
         os.environ.update(SWE_ARM=arm, SWE_TIE=str(int(tied)), SWE_MTP=str(int(mtp)))
         params.untie_embeddings_and_output_weights = not tied
         torch.manual_seed(7)
@@ -80,6 +83,32 @@ for arm in ("d2", "inkling"):
             torch.testing.assert_close(base, pair[:2], rtol=0, atol=0)
         if label == "base":
             base = pair[:2].detach()
+        if label == "tied":
+            tied_main = pair[:2].detach()
+        if label == "tied_nomtp":
+            torch.testing.assert_close(tied_main, pair, rtol=0, atol=0)
+            assert sum(p.numel() for p in m.parameters()) == 55_827_200
+            assert set(m.state_dict()) == {"backbone." + key for key in m.backbone.state_dict()}
+            assert "backbone.embed.weight" not in m.state_dict()
+            assert tuple(m.backbone.lm_head.weight.shape) == (64509, 512)
+            assert abs(m.input_scale - 0.02 * 512**0.5) < 1e-12
+            opt = torch.optim.AdamW(m.parameters(), lr=0.0012, betas=(0.9, 0.95), weight_decay=0.1)
+            torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0, error_if_nonfinite=True)
+            opt.step()
+            assert len(opt.state) == len(list(m.parameters()))
+            restored = t.SWEModel(None)
+            restored.load_state_dict(m.state_dict(), strict=True)
+            other = torch.optim.AdamW(restored.parameters(), lr=0.0012)
+            other.load_state_dict(opt.state_dict())
+            assert restored.backbone.embed.weight is restored.backbone.lm_head.weight
+            with torch.no_grad():
+                m.eval()
+                restored.eval()
+                torch.testing.assert_close(
+                    m(ids, labels, cats, 0.05), restored(ids, labels, cats, 0.05), rtol=0, atol=0
+                )
+                m.train()
+            del restored, other, opt
         record = dict(loss_terms=pair.detach().tolist(), parameters=sum(p.numel() for p in m.parameters()))
         # A matching prefix can end early in a DP batch. Empty ranks must still
         # participate in reduction/backprop and contribute zero to numerator and weight.

@@ -21,7 +21,7 @@ def check(ok, why):
         raise ValueError(why)
 
 
-def prepare(home, world, cache=None, indexed=False):
+def prepare(home, world, cache=None, indexed=False, emit_prefix=False):
     tag = "ailab_swe_r2"
     source = home / "ml_data" / ("ml_data__" + tag)
     train = source / ("swe_pretrain_21mix_indexed" if indexed else "swe_pretrain_21mix")
@@ -133,7 +133,7 @@ def prepare(home, world, cache=None, indexed=False):
     check(world > 0 and world <= 128, "Unsupported DP size")
     batch = world * 32768
     steps = math.ceil(m["tokens"] / batch)
-    return dict(
+    plan = dict(
         world=world,
         actual_tokens=m["tokens"],
         steps=steps,
@@ -141,6 +141,9 @@ def prepare(home, world, cache=None, indexed=False):
         save_interval=math.ceil(2e9 / batch),
         manifest_sha256=manifest_hash,
     )
+    if emit_prefix:
+        plan["prefix"] = {k: m[k] for k in ("kind", "tokens", "docs", "session_order_sha256")}
+    return plan
 
 
 INDEXED_SHA256 = "7a6f7ca2643edab65b9bf2590301e2ac61336cb8617be56fc96f338a11d93e35"
@@ -151,7 +154,11 @@ if __name__ == "__main__":
     p.add_argument("world", type=int)
     p.add_argument("--stage", type=Path)
     p.add_argument("--indexed", action="store_true")
+    p.add_argument("--emit-prefix", action="store_true")
     a = p.parse_args()
-    plan = prepare(a.home, a.world, a.stage, a.indexed)
+    plan = prepare(a.home, a.world, a.stage, a.indexed, a.emit_prefix)
     print(json.dumps(plan), file=sys.stderr, flush=True)
-    print(plan["steps"], plan["save_interval"], plan["actual_tokens"], plan["manifest_sha256"][:12])
+    fields = [plan["steps"], plan["save_interval"], plan["actual_tokens"], plan["manifest_sha256"][:12]]
+    if a.emit_prefix:
+        fields.append(json.dumps(plan["prefix"], separators=(",", ":")))
+    print(*fields)
