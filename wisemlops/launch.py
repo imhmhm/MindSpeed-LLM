@@ -153,6 +153,9 @@ def pre_tasks(cfg, rest=None):
 
     ## shell=False; also returns what the barrier block below has to fetch
     data_copy_plan = resolve_data_source(cfg, data_cache_dir_root)
+    if not copy_data_to_cache:
+        # The data path is already the final path, possibly on a read-only warmup mount.
+        data_copy_plan = []
 
     ma_vj_name = os.getenv("MA_VJ_NAME", "")
     if ma_vj_name:
@@ -174,7 +177,6 @@ def pre_tasks(cfg, rest=None):
     ):
         
         ## copy data to cache (.bin + .idx per prefix)
-        ## when use_obs is False and copy_data_to_cache is False, src and cache paths are the same
         tic = time.time()
         
         ## one entry per data source: a single blend, or one per per-split stream.

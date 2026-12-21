@@ -103,7 +103,7 @@ def ordered_plan(lengths, length, batch, train):
 class SWEGPTDataset(torch.utils.data.Dataset):
     """Read two aligned GPT fields and use the same token shift as the audited R2 reader."""
 
-    def __init__(self, folder, record, split, length, batch):
+    def __init__(self, folder, record, split, length, batch, data_cache_path=None):
         train = split == Split.train
         self.meta = record["train" if train else "validation"]
         self.total = self.meta["tokens"]
@@ -125,6 +125,7 @@ class SWEGPTDataset(torch.utils.data.Dataset):
         cfg = GPTDatasetConfig(
             random_seed=0,
             sequence_length=length,
+            path_to_cache=data_cache_path,
             tokenizer=token_meta,
             blend=([str(ids.prefix(0))], None),
             split="1,0,0" if train else "0,1,0",
@@ -153,7 +154,7 @@ class SWEGPTDataset(torch.utils.data.Dataset):
         )
 
 
-def make_datasets(folder, tokenizer, length, batch, marker="ready.json"):
+def make_datasets(folder, tokenizer, length, batch, marker="ready.json", data_cache_path=None):
     check(marker in ("ready.json", "prefix_2b.json"), "Unsupported split")
     file = "indexed_prefix_2b.json" if marker == "prefix_2b.json" else "indexed.json"
     record = json.loads((folder / file).read_text())
@@ -182,5 +183,6 @@ def make_datasets(folder, tokenizer, length, batch, marker="ready.json"):
                 "Payload differs from source",
             )
     return tuple(
-        SWEGPTDataset(folder, record, split, length, batch) for split in (Split.train, Split.valid)
+        SWEGPTDataset(folder, record, split, length, batch, data_cache_path)
+        for split in (Split.train, Split.valid)
     )

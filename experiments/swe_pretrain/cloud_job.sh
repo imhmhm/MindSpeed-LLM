@@ -1,0 +1,103 @@
+#!/bin/bash
+# Shared SWE scheduling. The numbered WiseMLOps jobs own the exact launch command.
+swe_prepare() {
+    profile=$1
+    unset SWE_R3 SWE_TIE SWE_MTP SWE_PAIRED_PREFIX SWE_SR49_FIXED SWE_STAGE_CACHE
+    export SWE_TOKENIZER=ailab SWE_REV=r2 SWE_MANIFEST=ready.json
+    export SWE_LOSS=swarm SWE_ATTENTION=split TASK_QUEUE_ENABLE=2 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+    export SWE_ASSETS="$MTP_DATASET_HOME" SWE_DATA="$WARMUP_MTP_DATASET_HOME/ml_data"
+    base="$SWE_DATA/ml_data__ailab_swe_r2"
+    export SWE_DEV="$base/swe_dev_local" SWE_UPSTREAM="$base/swe_reference"
+    export MA_NUM_GPUS=${MA_NUM_GPUS:-8}
+    nodes=${MA_NUM_HOSTS:-1}
+    rank=${VC_TASK_INDEX:-0}
+    [[ "$MA_NUM_GPUS" =~ ^[1-9][0-9]*$ && "$nodes" =~ ^[1-9][0-9]*$ && "$rank" =~ ^[0-9]+$ ]] || exit 2
+    (( rank < nodes )) || exit 2
+    world=$(( MA_NUM_GPUS * nodes ))
+    mode=${SWE_MODE:-full}
+    case "$mode" in full|probe|preflight) ;; *) echo "Invalid SWE_MODE=$mode" >&2; exit 2 ;; esac
+    if [[ "$mode" != preflight && "$nodes" -gt 1 ]]; then
+        : "${VC_TASK_INDEX:?}" "${MA_VJ_NAME:?}" "${MA_TASK_NAME:?}"
+    fi
+    local args=(--warmup-home "$WARMUP_MTP_DATASET_HOME" --mount-wait "${SWE_MOUNT_WAIT_SECONDS:-60}")
+    case "$SWE_DATA_FORMAT" in
+        indexed) suffix=_indexed; args+=(--indexed) ;;
+        packed) suffix= ;;
+        *) echo "Invalid SWE_DATA_FORMAT=$SWE_DATA_FORMAT" >&2; exit 2 ;;
+    esac
+    if [[ $profile == r3 ]]; then
+        export SWE_R3=1 SWE_TIE=1 SWE_MTP=0
+        args+=(--emit-prefix)
+    fi
+    echo "SWE node=$rank mode=$mode data_format=$SWE_DATA_FORMAT warmup=$SWE_DATA task=$SWE_ASSETS"
+    local plan tokens hash prefix_json run_id
+    plan=$(python experiments/swe_pretrain/full_plan.py "$MTP_DATASET_HOME" "$world" "${args[@]}")
+    read -r steps interval tokens hash prefix_json <<< "$plan"
+    seed=${SWE_SEED:-3668}
+    [[ "$seed" =~ ^[0-9]+$ ]] || exit 2
+    if [[ $profile == r3 ]]; then
+        [[ -n "$prefix_json" ]] || exit 2
+        export SWE_PAIRED_PREFIX="$prefix_json"
+        run_id="swe22_r3${suffix}_d2_tied_nomtp_adam12_${hash}_dp${world}_s${seed}${SWE_RUN_ID:+_${SWE_RUN_ID}}"
+    else
+        run_id=${SWE_RUN_ID:-swe22_r2${suffix}_${SWE_ARM}_${hash}_dp${world}_s${seed}}
+    fi
+    [[ "$run_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || exit 2
+    export SWE_SAVE="$MTP_DATASET_HOME/ckpt/mcore/$run_id"
+    last=0
+    if [[ -f "$SWE_SAVE/latest_checkpointed_iteration.txt" ]]; then
+        last=$(cat "$SWE_SAVE/latest_checkpointed_iteration.txt")
+        [[ "$last" =~ ^[0-9]+$ && "$last" -le "$steps" ]] || exit 2
+    fi
+    # The first multi-node launcher saved only worker 0. Preserve this evidence
+    # and measure the next 120 steps on the same scheduler and sample cursor.
+    probe_end=120
+    if [[ $profile == r3 && $last == 120 && -f "$SWE_SAVE/probe.log" && ! -f "$SWE_SAVE/probe.json" ]] &&
+        ! grep -q 'elapsed time per iteration' "$SWE_SAVE/probe.log"; then
+        probe_end=240
+    fi
+    echo "SWE arm=$SWE_ARM DP=$world GBS=$world tokens=$tokens steps=$steps checkpoint=$SWE_SAVE last=$last probe_end=$probe_end"
+}
+
+swe_run() {
+    local checker=experiments/swe_pretrain/d2_cloud.py
+    if [[ "$mode" == preflight ]]; then
+        if [[ $profile == r3 ]]; then
+            # Pass the exact config and overrides following 'python wisemlops/launch.py'.
+            SWE_PROBE_END="$probe_end" python "$checker" render "${@:3}"
+        fi
+        return 0
+    fi
+    if [[ $profile == r3 ]]; then
+        if (( last > 0 && rank == 0 )); then
+            python "$checker" resume "$last" "$world" "$steps" "$seed" "$probe_end"
+        fi
+        if (( last < probe_end )); then
+            "$@" exit-interval="$probe_end" save-interval="$probe_end" 2>&1 | tee probe.log
+            python "$checker" collect "$probe_end" "$world" "$steps" "$seed"
+            last=$probe_end
+        fi
+        if [[ $mode == probe ]]; then return 0; fi
+        if (( last < steps )); then
+            "$@"
+        fi
+        if (( rank == 0 )); then
+            python "$checker" verify "$steps" "$world" "$steps" "$seed"
+        fi
+    elif [[ $mode == probe ]]; then
+        if (( last < 120 )); then "$@" exit-interval=120; fi
+    elif (( last < steps )); then
+        "$@"
+    fi
+    if [[ "$mode" == full && $rank == 0 && ${SWE_EVAL:-1} == 1 ]]; then
+        local ckpt view
+        ckpt=$(printf '%s/iter_%07d/mp_rank_00/model_optim_rng.pt' "$SWE_SAVE" "$steps")
+        for view in original local; do
+            if [[ ! -s "$SWE_SAVE/score_$view/summary.json" ]]; then
+                torchrun --nnodes=1 --nproc-per-node="$MA_NUM_GPUS" --master-port=60555 \
+                    experiments/swe_pretrain/score_dev.py "$SWE_ARM" "$ckpt" "$base/swe_dev_$view" "$SWE_SAVE/score_$view"
+            fi
+        done
+    fi
+}

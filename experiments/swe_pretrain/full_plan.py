@@ -65,11 +65,11 @@ def source_diagnostic(home, release):
     return detail
 
 
-def read_release(home, release, wait_seconds):
+def read_release(home, release, wait_seconds, mount_name="MTP_DATASET_HOME"):
     """Wait only for transient mount errors. Never use a local manifest as the authority."""
     check(wait_seconds >= 0, "SWE_MOUNT_WAIT_SECONDS must be nonnegative")
     node = os.environ.get("VC_TASK_INDEX", "0")
-    prefix = f"SWE source node={node} host={socket.gethostname()} MTP_DATASET_HOME={home}"
+    prefix = f"SWE source node={node} host={socket.gethostname()} {mount_name}={home}"
     start = time.monotonic()
     waiting = False
     while True:
@@ -80,9 +80,9 @@ def read_release(home, release, wait_seconds):
             left = wait_seconds - (time.monotonic() - start)
             if left <= 0 or exc.errno not in (errno.ENOENT, errno.ESTALE, errno.EAGAIN, errno.ETIMEDOUT):
                 raise RuntimeError(
-                    f"{prefix} cannot read PFS manifest before cache copy: {exc}. "
+                    f"{prefix} cannot read the training manifest: {exc}. "
                     f"{source_diagnostic(home, release)}. Check the mount on every node. "
-                    "Set MTP_DATASET_HOME to the mounted PFS root containing ml_data and hf_model."
+                    f"Set {mount_name} to the mounted root containing ml_data."
                 ) from exc
             if not waiting:
                 print(f"{prefix} waiting up to {wait_seconds}s for {release}: {exc}", file=sys.stderr, flush=True)
@@ -94,12 +94,15 @@ def read_release(home, release, wait_seconds):
     return data, sha
 
 
-def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wait=0):
+def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wait=0, warmup_home=None):
+    check(warmup_home is None or cache is None, "Warmup data must be read in place")
     tag = "ailab_swe_r2"
-    source = home / "ml_data" / ("ml_data__" + tag)
+    data_home = warmup_home if warmup_home is not None else home
+    source = data_home / "ml_data" / ("ml_data__" + tag)
     train = source / ("swe_pretrain_21mix_indexed" if indexed else "swe_pretrain_21mix")
     release = train / ("indexed.json" if indexed else "ready.json")
-    raw, release_sha = read_release(home, release, mount_wait)
+    mount_name = "WARMUP_MTP_DATASET_HOME" if warmup_home is not None else "MTP_DATASET_HOME"
+    raw, release_sha = read_release(data_home, release, mount_wait, mount_name)
     info = json.loads(raw)
     if indexed:
         check(
@@ -237,12 +240,14 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("home", type=Path)
     p.add_argument("world", type=int)
-    p.add_argument("--stage", type=Path)
+    storage = p.add_mutually_exclusive_group()
+    storage.add_argument("--stage", type=Path)
+    storage.add_argument("--warmup-home", type=Path)
     p.add_argument("--indexed", action="store_true")
     p.add_argument("--emit-prefix", action="store_true")
     p.add_argument("--mount-wait", type=int, default=0)
     a = p.parse_args()
-    plan = prepare(a.home, a.world, a.stage, a.indexed, a.emit_prefix, a.mount_wait)
+    plan = prepare(a.home, a.world, a.stage, a.indexed, a.emit_prefix, a.mount_wait, a.warmup_home)
     print(json.dumps(plan), file=sys.stderr, flush=True)
     fields = [plan["steps"], plan["save_interval"], plan["actual_tokens"], plan["manifest_sha256"][:12]]
     if a.emit_prefix:

@@ -33,7 +33,8 @@ def datasets(counts):
         if len(args.data_path) != 1 or data_path.name != "part-000_text_document":
             raise ValueError("Expected exactly one R2 IndexedDataset prefix")
         train, valid = make_datasets(
-            data_path.parent, tokenizer, args.seq_length, args.global_batch_size, marker
+            data_path.parent, tokenizer, args.seq_length, args.global_batch_size, marker,
+            data_cache_path=getattr(args, "data_cache_path", None),
         )
     elif data_format == "packed":
         train = Packed(data_path.parent, args.seq_length, tokenizer, marker, args.global_batch_size)

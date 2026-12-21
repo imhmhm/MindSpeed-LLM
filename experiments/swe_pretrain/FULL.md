@@ -2,24 +2,38 @@
 
 ## R3 云上 d2，AdamW、首尾共享、无 MTP
 
-WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，挂载 `huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B。所有节点使用同一环境变量 `JOB_INDEX`，后续切换实验只改编号。
+WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，同时挂载 `huashan_zhh_wulan_pfs` 与只读预热盘 `warmup_huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B。所有节点使用同一环境变量 `JOB_INDEX`，后续切换实验只改编号。
 
-| 环境变量 | 读取格式 | 实验脚本 | 缓存子目录 |
+| 环境变量 | 读取格式 | 实验脚本 | 预热盘数据子目录 |
 |---|---|---|---|
 | `JOB_INDEX=1` | Megatron IndexedDataset | `debug-mtp_swe-1.sh` | `swe_pretrain_21mix_indexed` |
 | `JOB_INDEX=2` | Packed | `debug-mtp_swe-2.sh` | `swe_pretrain_21mix` |
 
-编号决定读取格式，覆盖环境中已有的 `SWE_DATA_FORMAT`。编号缺失或脚本不存在时，入口在复制数据和启动训练前退出。两组沿用同一模型、学习率与数据顺序，均关闭 MTP。原来的两个长文件名仍可用于已有作业，恢复时选择与原作业一致的格式、拓扑、种子和运行标识。
+编号决定读取格式，覆盖环境中已有的 `SWE_DATA_FORMAT`。编号缺失或脚本不存在时，入口在预检前退出。两组沿用同一模型、学习率与数据顺序，均关闭 MTP。原来的两个长文件名仍可用于已有作业，恢复时选择与原作业一致的格式、拓扑、种子和运行标识。
 
-**本地缓存**　两个编号的 full 和 probe 默认在每台机器先从 PFS 复制训练数据，再从 `/cache/inputs/swe22_r2/ml_data__ailab_swe_r2/` 对应子目录读取。脚本 1 固定使用 indexed，包含 108 组训练分片和一组验证分片的文本及类别双字段，共 436 个 .bin 和 .idx 文件，另有 indexed.json。两个字段共享 Megatron 样本索引。Packed 缓存 216 个训练文件与 ready.json。每种格式每台约 235 GB，建议每种至少预留 250 GB，两份缓存共存时预留 500 GB。分片逐文件校验 SHA-256，只复制缺失或不匹配的文件。日志中 `SWE cache` 显示已校验文件数、实际复制量和耗时。
+### 挂载和数据路径
 
-**数据源与恢复**　保持 `USE_OBS=0` 使用挂载的 PFS。设置 `SWE_STAGE_CACHE=0` 可直接从 PFS 训练。仅切换存储位置时保持原检查点目录。原文与本地模板终点评分、检查点仍在 PFS。两种训练格式使用独立目录，切换格式相当于启动独立实验。
+两种编号和历史长文件名都遵循 `debug-mtp_pt-3.sh` 的挂载约定。各节点保持 `USE_OBS=0`、`copy_data_to_cache=false`。仅代码和训练时的 tokenizer 使用节点本地缓存。旧变量 `SWE_STAGE_CACHE` 不再控制云上训练数据。
 
-**排查源清单不可见**　所有节点都要挂载同一份 `huashan_zhh_wulan_pfs`。默认根目录为 `/opt/huawei/dataset/huashan_zhh_wulan_pfs`。若平台另设挂载名，给所有节点设置 `MTP_DATASET_HOME`，指向同时包含 `ml_data/` 和 `hf_model/` 的根目录。作业还要在该根目录下写入 `outputs/flags/` 和 `ckpt/`。仅配置 OBS 地址无法满足这个入口的要求。启动脚本固定使用 `USE_OBS=0`。
+| 变量或参数 | 路径和用途 |
+|---|---|
+| `MTP_DATASET_HOME` | `/opt/huawei/dataset/huashan_zhh_wulan_pfs`，可读写 |
+| `WARMUP_MTP_DATASET_HOME` | `/opt/huawei/dataset/warmup_huashan_zhh_wulan_pfs`，只读 |
+| `mount_dataset_mtp_task` | `$MTP_DATASET_HOME`，读词表，写同步标志、检查点、探针日志和评分 |
+| `mount_dataset_ml_data` | `$WARMUP_MTP_DATASET_HOME/ml_data`，读取发布清单、训练和验证分片、两套 Dev 和参考代码 |
+| `data-cache-path` | `$MTP_DATASET_HOME/megatron_data_cache`，传给 Megatron 和双字段 GPTDataset。SWE 的有序采样计划在内存中构建 |
 
-1. 在原作业的挂载和节点配置下设置 `JOB_INDEX=1`、`SWE_MODE=preflight`、`SWE_STAGE_CACHE=0`。逐节点检查 `SWE source`。脚本 1 的 `indexed.json` 应为 `7a6f7ca2643e…`，脚本 2 的 `ready.json` 应为 `998d4f0b69d7…`。每台都应完成清单、分片元数据和参数预检。通过后移除后两个变量即可恢复默认的本机缓存和全量训练。
-2. 日志中 `source_dir` 指向 PFS，`train_dir` 指向训练读取目录。启动时对源清单暂时不可见的情况默认重试 60 秒，可设置 `SWE_MOUNT_WAIT_SECONDS=0` 立即诊断。权限拒绝、数据版本或校验错误直接退出。失败日志会区分无法访问的目录和目录可见但文件打不开的情况。
-3. 每个节点先读 PFS 清单，再独立准备本机缓存。完成后才进入 `wisemlops/launch.py` 的 `ma_utils.BarrierContextManager`，用共享 PFS 标志同步各节点，再启动 torchrun。清单由数据发布流程事先写入。等待其他节点完成缓存复制无法补齐 PFS 清单。
+平台已预热 `ml_data__ailab_swe_r2` 和 `ml_data__copytiktok_swe_r2`。这两个编号都训练 AILab。脚本 1 查验 `indexed.json`（SHA-256 前缀 `7a6f7ca2643e`）和 436 个训练与验证文件。脚本 2 查验 `ready.json`（`998d4f0b69d7`）和 216 个训练文件。预检核对清单、文件大小、原生索引哈希、词表、模板、参考代码和 Dev。不会逐节点重读整库计算载荷哈希。预热清单不可见时默认重试 60 秒，`SWE_MOUNT_WAIT_SECONDS=0` 可立即诊断。请核对 `SWE source` 的预热盘路径和清单。不会回退到普通盘的数据副本。
+
+### 第 120 步旧作业恢复
+
+原 32 卡 Indexed 作业在第 120 步保存成功，旧脚本只保留了节点 0 的 `probe.log`。MindSpeed 的 `print_rank_last` 在全局 rank 31 输出逐步指标。旧日志无法计算该窗口的稳态吞吐。
+
+用同一入口和原 4 × 8 拓扑设置 `JOB_INDEX=1`、`SWE_MODE=full`，保留原种子和检查点名，无须改 `SWE_RUN_ID`。确认启动日志有 `last=120 probe_end=240`。旧日志、模型、AdamW 步数、RNG 和 3,840 条样本的游标通过核验后，按原日程继续第 121–240 步，取 141–240 步计算稳态速度。核验通过后从第 241 步继续，共计仍为 74,767 步。若日志中已经存在逐步记录但缺步，仍会报错。
+
+各节点在 `probe_logs/step_0000120/` 或 `probe_logs/step_0000240/` 写入独立的 `worker-<编号>.log`，通过 `ma_utils.BarrierContextManager` 同步。节点 0 汇总所有 rank 的梯度检查，从实际包含最后一个 rank 的日志读取 120 条指标，核对损失、跳步、NaN 和检查点后写 `probe.json`。原 `probe.log` 保留。
+
+### 训练配置
 
 | 项目 | 新入口配置 |
 |---|---|
@@ -27,22 +41,22 @@ WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择
 | 共享与损失 | 一个 lm_head 权重兼作输入，输入乘 0.45254834。关闭 +2、+3 MTP，保留角色权重、共轭 CE、dropout 和跨会话掩码 |
 | 优化器 | AdamW，β=(0.9, 0.95)，WD 0.1，梯度裁剪 1.0，BF16，种子 3668 |
 | 学习率 | 峰值 0.0012，cosine，前 2% 预热，终值 0.00012。使用与本机相同的峰值，无额外批量缩放 |
-| 数据 | AILab SWE R2 全量，21 路、1,756,559 条会话、78,398,042,433 个 token，默认从各节点本地缓存读取 |
+| 数据 | AILab SWE R2 全量，21 路、1,756,559 条会话、78,398,042,433 个 token，从预热盘只读映射 |
 | 32 卡 | 每卡一条 32,768 token 序列，DP32，GBS32，TP=PP=CP=1，每次更新 1,048,576 个位置，一遍 74,767 步 |
 | 检查点 | 120 步探针、每 1,908 步及终点。在挂载根下 `ckpt/mcore/` 写入。Indexed 使用 `swe22_r3_indexed_d2_tied_nomtp_adam12_998d4f0b69d7_dp32_s3668`，Packed 使用 `swe22_r3_d2_tied_nomtp_adam12_998d4f0b69d7_dp32_s3668` |
 
 **操作与验收**
 
-1. 默认 `SWE_MODE=full`。先按完整 74,767 步日程训练 120 步。各节点核验本机梯度记录，主节点检查跳步、NaN、MTP 关闭、共享表、模型权重、AdamW 状态、RNG 和第 3,840 条样本的游标。在第 21–120 步计算每卡吞吐，在 `probe.json` 写出余下预计小时，打印 `SWE verified`。同一任务从第 121 步继续。首批样本不会重读，学习率不会重置。仅测速可设置 `SWE_MODE=probe` 后另用 full 恢复。
-2. 仅预检可设 `SWE_MODE=preflight`。按平台变量 `MA_NUM_HOSTS` 与 `MA_NUM_GPUS` 推导卡数，校验 PFS 文件、词表、模板、Dev、清单和 WiseMLOps 参数。预检不启动 torchrun，默认跳过整库复制。预检时显式设 `SWE_STAGE_CACHE=1` 可同时准备缓存。
+1. 新作业默认 `SWE_MODE=full`。先按完整 74,767 步日程训练 120 步。各节点核验本机梯度记录，主节点检查跳步、NaN、MTP 关闭、共享表、模型权重、AdamW 状态、RNG 和第 3,840 条样本的游标。在第 21–120 步计算每卡吞吐，在 `probe.json` 写出余下预计小时，打印 `SWE verified`。同一任务从第 121 步继续。首批样本不会重读，学习率不会重置。仅测速可设置 `SWE_MODE=probe` 后另用 full 恢复。
+2. 仅预检可设 `SWE_MODE=preflight`。按平台变量 `MA_NUM_HOSTS` 与 `MA_NUM_GPUS` 推导卡数，核对两个挂载、训练清单和 WiseMLOps 参数。预检不启动 torchrun。
 3. 中断后用同一入口、拓扑、种子及运行标识恢复。已有完整终点时跳过训练。复跑独立实验时，`SWE_RUN_ID` 作为本入口目录后缀，不要同时写同一目录。训练完成后在首节点 8 卡分别评测 `score_original/summary.json` 和 `score_local/summary.json`，以原文 495 条会话的 AgenticBPB 为主。
-4. 实际每卡吞吐记为 v，32 卡训练时间约为 74,767 × 32,768 ÷ v ÷ 3,600 小时。以本机 AILab d2 1.2e-3 有 MTP、独立词表训练全程 50,770 tokens/s/NPU 作参考，假设 32 卡保留 90% 每卡吞吐，约 14.89 小时、477 卡时。按 80%–95% 为 14.11–16.76 小时。建议预留 18 小时，首次复制、缓存校验和排队时间另计。实际以 32 卡 probe 校准。
+4. 实际每卡吞吐记为 v，32 卡训练时间约为 74,767 × 32,768 ÷ v ÷ 3,600 小时。以本机 AILab d2 1.2e-3 有 MTP、独立词表训练全程 50,770 tokens/s/NPU 作参考，假设 32 卡保留 90% 每卡吞吐，约 14.89 小时、477 卡时。按 80%–95% 为 14.11–16.76 小时。建议预留 18 小时，预热准备和排队时间另计。实际以 32 卡 probe 校准。
 
 **选择依据**　0.4B 等会话初选中，AILab d2 的 3e-4、6e-4、1.2e-3 原文 BPB 为 0.950514、0.877145、0.856304。3e-4 时单独共享为 0.925090，单独去 MTP 为 0.942909，吞吐分别为 50,931、52,455 tokens/s/NPU。联合配置尚无 32 卡全量结果。GBS 从 8 增至 32，会改变更新次数。此次为独立的全量验证，沿用原来的 0.4B、2B 队列。
 
 ## R2 历史云上入口
 
-分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`。在 WiseMLOps 选择本分支，挂载 `huashan_zhh_wulan_pfs`，入口使用 `wisemlops/jobs/mtp_pretrain_ailab_swe_22m.sh`。发布清单 SHA-256 前 12 位为 `998d4f0b69d7`。默认训练 22.8M 非词表参数的 d2，使用新版 AILab 严格逐位数字、广义 CJK、加 80 词的 64,509 行词表。完整训练只读一次 21 路混合语料。切换到单遍 Inkling 2 Mini 时设置 `SWE_ARM=inkling`。
+分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`。在 WiseMLOps 选择本分支，同时挂载 `huashan_zhh_wulan_pfs` 与只读预热盘 `warmup_huashan_zhh_wulan_pfs`，入口使用 `wisemlops/jobs/mtp_pretrain_ailab_swe_22m.sh`。发布清单 SHA-256 前 12 位为 `998d4f0b69d7`。默认训练 22.8M 非词表参数的 d2，使用新版 AILab 严格逐位数字、广义 CJK、加 80 词的 64,509 行词表。完整训练只读一次 21 路混合语料。切换到单遍 Inkling 2 Mini 时设置 `SWE_ARM=inkling`。
 
 ### R2 启动与恢复
 
@@ -53,7 +67,6 @@ WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择
 | `SWE_MODE=preflight` | 检查全量发布标记、21 路计数、分片长度、词表与 Dev 哈希，打印实际 token、步数和目录后退出。 |
 | `SWE_MODE=probe` | 按全量日程从头跑 120 步，保存后退出。检查 8 卡或多机各 rank 的梯度、跳步、NaN、吞吐和显存。 |
 | `SWE_MODE=full`（默认） | 从同一目录的最后完整检查点恢复模型、优化器、数据游标和 RNG，或从头开始。末步后在首节点评测原文和本地模板。 |
-| `SWE_STAGE_CACHE=1` | 将训练用的 ID 和类别分片逐文件复制到每台机器的 /cache，再检查 SHA-256。每台需留足约 250 GB 缓存空间。历史 R2 入口默认直接映射 PFS 文件。 |
 | `SWE_RUN_ID` | 可选的独立实验名。默认含结构、清单摘要、总卡数及种子。复现实验用新名，恢复时保持原名。 |
 | `SWE_EVAL=0` | 只训练。可用相同参数恢复已完成的作业并打开评分。 |
 

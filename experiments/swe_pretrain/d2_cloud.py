@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 from types import SimpleNamespace
 
 from full_plan import check
@@ -33,8 +34,9 @@ def render(argv):
     world = int(os.environ["MA_NUM_GPUS"]) * int(os.getenv("MA_NUM_HOSTS", "1"))
     steps = math.ceil(TOKENS / (world * LENGTH))
     limit = prefix()
+    probe_end = int(os.environ.get("SWE_PROBE_END", "120"))
     for probe in (True, False):
-        options = argv[2:] + (["exit-interval=120", "save-interval=120"] if probe else [])
+        options = argv[2:] + ([f"exit-interval={probe_end}", f"save-interval={probe_end}"] if probe else [])
         cfg = OmegaConf.merge(OmegaConf.load(argv[1]), OmegaConf.from_cli(options))
         data = Path(cfg.mount_dataset_ml_data) / ("ml_data__" + cfg.tokenizer_tag)
         launch.resolve_data_source(cfg, str(data))
@@ -48,6 +50,19 @@ def render(argv):
 
         path = Path(get("data-path"))
         indexed = os.environ["SWE_DATA_FORMAT"] == "indexed"
+        task = Path(os.environ["SWE_ASSETS"])
+        check(
+            os.environ["USE_OBS"] == "0"
+            and cfg.copy_data_to_cache is False
+            and Path(cfg.mount_dataset_mtp_task) == task
+            and Path(cfg.mount_dataset_ml_data) == Path(os.environ["SWE_DATA"])
+            and Path(get("data-cache-path")) == task / "megatron_data_cache"
+            and Path(cfg.save).parent == task / "ckpt/mcore"
+            and Path(os.environ["SWE_DEV"]) == data / "swe_dev_local"
+            and Path(os.environ["SWE_UPSTREAM"]) == data / "swe_reference"
+            and path.parent == data / ("swe_pretrain_21mix_indexed" if indexed else "swe_pretrain_21mix"),
+            "Wrong warmup, cache or checkpoint paths",
+        )
         check((Path(str(path) + ".bin") if indexed else path).is_file(), "Incorrect training path")
         check(
             cfg.entry == "experiments/swe_pretrain/train.py"
@@ -67,7 +82,7 @@ def render(argv):
             "ffn-hidden-size": 680,
             "hidden-size": 512,
             "num-layers": 12,
-            "save-interval": 120 if probe else math.ceil(2e9 / (world * LENGTH)),
+            "save-interval": probe_end if probe else math.ceil(2e9 / (world * LENGTH)),
             "lr": 0.0012,
             "min-lr": 0.00012,
             "lr-warmup-fraction": 0.02,
@@ -79,7 +94,7 @@ def render(argv):
         for key, value in required.items():
             check(float(get(key)) == value, "Incorrect flag " + key)
         check(
-            (get("exit-interval") == "120" if probe else "--exit-interval" not in flags)
+            (get("exit-interval") == str(probe_end) if probe else "--exit-interval" not in flags)
             and "--bf16" in flags,
             "Unexpected run length or dtype",
         )
@@ -106,6 +121,8 @@ def render(argv):
                     world=world,
                     settings=settings,
                     data=str(path),
+                    data_cache=get("data-cache-path"),
+                    copy_data_to_cache=cfg.copy_data_to_cache,
                     seed=int(get("seed")),
                     limit=limit,
                     flags=required,
@@ -116,25 +133,36 @@ def render(argv):
         )
 
 
-def gradients(log):
-    rank = int(os.getenv("VC_TASK_INDEX", "0"))
-    width = int(os.environ["MA_NUM_GPUS"])
+def gradient_ranks(log):
     # The training hooks check non-zero finite gradients before printing.
-    seen = set(map(int, re.findall(r"SWE gradient probe rank (\d+):", log)))
+    return set(map(int, re.findall(r"SWE gradient probe rank (\d+):", log)))
+
+
+def gradients(log, rank=None):
+    if rank is None:
+        rank = int(os.getenv("VC_TASK_INDEX", "0"))
+    width = int(os.environ["MA_NUM_GPUS"])
+    seen = gradient_ranks(log)
     check(
         seen == set(range(rank * width, (rank + 1) * width)),
         f"Missing gradient checks on node {rank}: {seen}",
     )
 
 
-def probe_stats(log, world, horizon):
+def probe_stats(log, world, horizon, end=120):
     from timings import STEP
 
+    matches = STEP.findall(log)
     rows = {
         int(i): (int(n), float(ms), int(batch), int(skip), int(nan))
-        for i, n, ms, batch, skip, nan in STEP.findall(log)
+        for i, n, ms, batch, skip, nan in matches
     }
-    check(set(rows) == set(range(1, 121)), "Incomplete 120-step log")
+    expected = set(range(end - 119, end + 1))
+    check(
+        len(matches) == 120 and set(rows) == expected,
+        f"Expected steps {end-119}..{end} from rank {world-1}, parsed {len(matches)} rows, "
+        f"first missing steps: {sorted(expected - set(rows))[:10]}",
+    )
     check("mtp2 loss:" not in log and "mtp3 loss:" not in log, "Unexpected MTP loss")
     check(
         all(
@@ -145,11 +173,11 @@ def probe_stats(log, world, horizon):
     )
     losses = re.findall(r"\blm loss:\s+(\S+)", log)
     check(len(losses) == 120 and all(math.isfinite(float(x)) for x in losses), "Invalid LM loss")
-    seconds = sum(rows[i][1] for i in range(21, 121)) / 1000
+    seconds = sum(rows[i][1] for i in range(end - 99, end + 1)) / 1000
     return dict(
-        steady_window=[21, 120],
+        steady_window=[end - 99, end],
         tokens_s_npu=100 * LENGTH / seconds,
-        estimated_remaining_train_hours=(horizon - 120) * seconds / 360000,
+        estimated_remaining_train_hours=(horizon - end) * seconds / 360000,
     )
 
 
@@ -214,7 +242,29 @@ def validate_state(obj, recipe, step, world, horizon, seed):
         )
 
 
-def verify(step, world, horizon, seed):
+def probe_logs(save, step, world):
+    """MindSpeed prints optimizer-step metrics on the last global rank only."""
+    folder = save / "probe_logs" / f"step_{step:07d}"
+    if step == 120 and not folder.exists():
+        # A completed probe from the old single-host launcher.
+        return (save / "probe.log").read_text(errors="replace")
+    width = int(os.environ["MA_NUM_GPUS"])
+    check(width > 0 and world > 0 and world % width == 0, "Invalid worker count")
+    seen = set()
+    last_log = None
+    for node in range(world // width):
+        log = (folder / f"worker-{node}.log").read_text(errors="replace")
+        ranks = gradient_ranks(log)
+        check(len(ranks) == width and not ranks.intersection(seen), f"Missing or repeated ranks on worker {node}")
+        seen.update(ranks)
+        # WiseMLOps can reorder node ranks during launch. Use the ranks actually logged.
+        if world - 1 in ranks:
+            last_log = log
+    check(seen == set(range(world)) and last_log is not None, f"Incomplete gradient checks: {seen}")
+    return last_log
+
+
+def verify(step, world, horizon, seed, *, legacy=False):
     import torch
 
     save = Path(os.environ["SWE_SAVE"])
@@ -223,11 +273,56 @@ def verify(step, world, horizon, seed):
     obj = torch.load(path, weights_only=False, map_location="cpu", mmap=True)
     validate_state(obj, json.loads((save / "recipe.json").read_text()), step, world, horizon, seed)
     report = dict(step=step, world=world, horizon=horizon, seed=seed, parameters=PARAMETERS, verified=True)
-    if step == 120:
-        report.update(probe_stats((save / "probe.log").read_text(errors="replace"), world, horizon))
-    out = save / ("probe.json" if step == 120 else "last_verified.json")
+    if legacy:
+        log = (save / "probe.log").read_text(errors="replace")
+        check(
+            step == 120 and world > int(os.environ["MA_NUM_GPUS"])
+            and re.search(r"successfully saved checkpoint from iteration\s+120\b", log)
+            and "elapsed time per iteration" not in log
+            and not (save / "probe.json").exists(),
+            "Only a legacy worker-0-only log can schedule the 121..240 probe",
+        )
+        gradients(log, 0)
+        check(all(g["step"] == 120 for g in obj["optimizer"]["optimizer"]["param_groups"]),
+              "Incomplete Adam steps at recovery")
+        print("SWE validated step 120 state. Missing worker metrics, measuring steps 121..240.", flush=True)
+        return
+    is_probe = step in (120, 240)
+    if is_probe:
+        report.update(probe_stats(probe_logs(save, step, world), world, horizon, step))
+    out = save / ("probe.json" if is_probe else "last_verified.json")
     out.write_text(json.dumps(report, indent=2) + "\n")
     print("SWE verified", json.dumps(report), flush=True)
+
+
+def collect(step, world, horizon, seed):
+    """Publish one log per worker and gate continuation on the verified global probe."""
+    from ma_utils import BarrierContextManager
+
+    rank = int(os.getenv("VC_TASK_INDEX", "0"))
+    nodes = int(os.getenv("MA_NUM_HOSTS", "1"))
+    check(nodes * int(os.environ["MA_NUM_GPUS"]) == world, "Wrong probe topology")
+    folder = Path(os.environ["SWE_SAVE"]) / "probe_logs" / f"step_{step:07d}"
+    job = re.sub(r"-vc\d+$", "", os.getenv("MA_VJ_NAME", "single"))
+    check(re.fullmatch(r"[A-Za-z0-9_-]+", job), "Invalid job name")
+    flags = folder / ("flags_" + job)
+    flags.mkdir(parents=True, exist_ok=True)
+    with BarrierContextManager(flag_path=str(flags), node_rank=rank, nnodes=nodes, sleep=2):
+        (folder / f"worker-{rank}.log").write_bytes(Path("probe.log").read_bytes())
+    # Do not start a second launch on workers while rank 0 is still checking the checkpoint.
+    if rank == 0:
+        try:
+            verify(step, world, horizon, seed)
+        except Exception:
+            (flags / "failed").touch()
+            raise
+        (flags / "verified").touch()
+    else:
+        deadline = time.monotonic() + 600
+        while not (flags / "verified").is_file():
+            check(not (flags / "failed").is_file(), "Probe verification failed on worker 0")
+            check(time.monotonic() < deadline, "Timed out waiting for probe verification on worker 0")
+            time.sleep(2)
 
 
 if __name__ == "__main__":
@@ -238,5 +333,10 @@ if __name__ == "__main__":
         gradients(Path(rest[0]).read_text(errors="replace"))
     elif command == "verify":
         verify(*map(int, rest))
+    elif command == "resume":
+        step, world, horizon, seed, end = map(int, rest)
+        verify(step, world, horizon, seed, legacy=step == 120 and end == 240)
+    elif command == "collect":
+        collect(*map(int, rest))
     else:
         raise ValueError(command)
