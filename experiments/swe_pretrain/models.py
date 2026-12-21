@@ -211,7 +211,16 @@ class Hybrid(nn.Module):
     def __init__(self):
         super().__init__()
         self.embed = nn.Embedding(VOCAB, 512)
-        self.layers = nn.ModuleList(HybridBlock(k) for k in "ccfscfcscfcs")
+        # Draw all weights in the historical order, including the convolution taps.
+        default = "ccfscfcscfcs"
+        self.pattern = os.environ.get("SWE_D2_PATTERN", default)
+        self.init_order = list(range(12))
+        if self.pattern == "cfcs" * 3:
+            self.init_order[1:3] = [2, 1]
+        elif self.pattern != default:
+            raise ValueError("Unsupported SWE d2 pattern")
+        layers = [HybridBlock(k) for k in default]
+        self.layers = nn.ModuleList(layers[i] for i in self.init_order)
         self.norm = nn.Parameter(torch.ones(512))
         self.lm_head = nn.Linear(512, VOCAB, bias=False)
 
@@ -279,7 +288,8 @@ def initialize(model, seed):
     if isinstance(model, Hybrid):
         init(model.embed.weight, 0.02)
         init(model.lm_head.weight, 512**-0.5, torch.Generator().manual_seed(seed + 10007))
-        for layer in model.layers:
+        for idx in model.init_order:
+            layer = model.layers[idx]
             for m in layer.modules():
                 if isinstance(m, nn.Linear):
                     init(m.weight, 0.02 / (24**0.5) if m in (layer.down, layer.out) else 0.02)

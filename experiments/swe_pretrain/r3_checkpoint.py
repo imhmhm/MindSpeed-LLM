@@ -22,6 +22,10 @@ def verify_probe(save, folder, trial, audit):
     plan = json.loads((folder / "plan.json").read_text())
     setting = recipe["ablation"]
     state = obj["model"]
+    if "pattern" in trial:
+        check(setting["pattern"] == trial["pattern"], "Wrong checkpoint layout")
+        for i, kind in enumerate(trial["pattern"]):
+            check((f"backbone.layers.{i}.taps" in state) == (kind == "c"), "Wrong convolution placement")
     check(
         obj["iteration"] == 120
         and args.consumed_train_samples == 960

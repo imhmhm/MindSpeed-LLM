@@ -90,8 +90,10 @@ def main():
         model.to(device=device).eval()
     else:
         state = torch.load(a.checkpoint, weights_only=False, map_location="cpu")
-        model = backbone(a.arm)
         settings = json.loads((a.checkpoint.parents[2] / "recipe.json").read_text()).get("ablation", {})
+        if a.arm == "d2":
+            os.environ["SWE_D2_PATTERN"] = settings.get("pattern", "ccfscfcscfcs")
+        model = backbone(a.arm)
         if settings.get("tied"):
             from r3_recipe import share
             share(model, settings["input_scale"])

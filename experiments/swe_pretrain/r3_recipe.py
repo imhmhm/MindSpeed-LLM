@@ -24,7 +24,13 @@ def ablation(args):
         raise ValueError("This comparison requires swarm loss and a matched session cutoff")
     if bool(args.untie_embeddings_and_output_weights) == tied:
         raise ValueError("Inconsistent WiseMLOps and model embedding settings")
+    layout = {}
+    if "SWE_D2_PATTERN" in os.environ:
+        if os.environ["SWE_ARM"] != "d2" or mtp or tied:
+            raise ValueError("Layer-order trial requires untied d2 without MTP")
+        layout["pattern"] = os.environ["SWE_D2_PATTERN"]
     return dict(
+        **layout,
         tied=tied,
         mtp=mtp,
         input_scale=scale_for(os.environ["SWE_ARM"]) if tied else 1.0,

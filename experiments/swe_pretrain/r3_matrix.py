@@ -99,6 +99,39 @@ def follow(controller, wrapper):
     raise RuntimeError("Old serial controller is still active")
 
 
+def take_over_d2(controller, wrapper):
+    """Adopt only a verified in-progress WiseMLOps d2 launcher at a queue change."""
+    req = read(dest / "order_cfcs/request.json")
+    check(read(dest / "active_scope.json")["active"] == ["d2"], "Expected d2-only queue")
+    p, w = (Path("/proc") / str(pid) for pid in (controller, wrapper))
+    parent, launcher = process_id(controller), process_id(wrapper)
+    children = p / "task" / str(controller) / "children"
+    current = read(dest / "status.json")
+    name = current["name"]
+    check(current["phase"] == "running" and name == req["finish_first"], "Wrong active job")
+    job = read(dest / name / "plan.json")
+    check(job["arm"] == "d2" and current["tier"] == "2b" and job["steps"] == current["steps"], "Not an active d2 job")
+    cmd = (w / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
+    check(controller > 1 and wrapper > 1 and launcher and parent and
+          p.stat().st_uid == w.stat().st_uid == os.getuid() and
+          int((dest / "matrix.pid").read_text()) == controller and
+          (p / "cwd").resolve() == root and (w / "cwd").resolve() == FRAMEWORK and
+          str(HERE / "r3_matrix.py").encode() in (p / "cmdline").read_bytes().split(b"\0") and
+          (w / "fd/1").resolve() == (dest / name / "train.log").resolve() and cmd == job["command"],
+          "Scheduler or launcher identity changed")
+    check(not get_checkpoint(base.saves / name, job["steps"]), "Endpoint already written")
+    handoff = dest / "order_cfcs/handoff.json"
+    base.dump(handoff, dict(name=name, parent=parent, launcher=launcher, time=now()))
+    check(parent == process_id(controller) and launcher == process_id(wrapper)
+          and children.read_text().split() == [str(wrapper)], "Queue is changing")
+    os.kill(controller, signal.SIGTERM)
+    for _ in range(100):
+        if parent != process_id(controller):
+            return
+        time.sleep(0.1)
+    raise RuntimeError("Old scheduler still running")
+
+
 def finish_previous(launcher):
     setup(True)
     run = r2 / OLD
@@ -222,6 +255,12 @@ def launch(opts, plan):
     lock = (dest.parent / "quality.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     base.dump(dest / "owns_queue.json", dict(pid=os.getpid(), start=now(), previous=OLD, launcher=launcher))
+    handoff = dest / "order_cfcs/handoff.json"
+    if handoff.exists():
+        prev = read(handoff)
+        running = tuple(prev["launcher"])
+        while process_id(running[0]) == running:
+            time.sleep(5)
     finish_previous(launcher)
     short = execute(plan["jobs"])
     from r3_results import analyze
@@ -241,6 +280,9 @@ def launch(opts, plan):
         check(len(active) * 2 == len(long), "Incomplete d2 shortlist")
         base.dump(dest / "d2_schedule/selected.json", dict(jobs=active, estimated=estimates(r2, active)))
         status("shortlist", runs=len(active), paused="inkling", peaks=choices)
+        from r3_order import run as run_order
+
+        run_order(root, dest, plan["jobs"], active, execute, status, idle)
         execute(active)
         analyze(dest, active, "2b", arms=("d2",))
         status("d2_cosine_complete", paused="inkling", next="d2_fixed_wsd")
@@ -262,6 +304,7 @@ if __name__ == "__main__":
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--plan-only", action="store_true")
     mode.add_argument("--follow", nargs=2, type=int, metavar=("CONTROLLER_PID", "LAUNCHER_PID"))
+    mode.add_argument("--take-over-d2", nargs=2, type=int, metavar=("CONTROLLER_PID", "LAUNCHER_PID"))
     opts = p.parse_args()
     root, cache = opts.root.resolve(), opts.cache.resolve()
     r2 = root / "results/swe_pretrain/r2"
@@ -284,6 +327,8 @@ if __name__ == "__main__":
     if opts.plan_only:
         print("Matched trials", len(plan["jobs"]), plan["short_estimate"])
         raise SystemExit(0)
+    if opts.take_over_d2:
+        take_over_d2(*opts.take_over_d2)
     mutex = (dest / "scheduler.lock").open("a")
     fcntl.flock(mutex, fcntl.LOCK_EX | fcntl.LOCK_NB)
     (dest / "matrix.pid").write_text(str(os.getpid()) + "\n")

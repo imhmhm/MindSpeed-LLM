@@ -91,12 +91,14 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
               code=subprocess.check_output(['git','rev-parse','HEAD'],cwd=FRAMEWORK,text=True).strip(),
               source_hashes={n:digest(HERE/n) for n in ('train.py','models.py','objective.py','packed.py','score_dev.py','auxiliary.py')})
     wsd = trial is not None and trial.get("scheduler") == "sr49_fixed"
-    for key in ("SWE_PAIRED_PREFIX", "SWE_R3", "SWE_TIE", "SWE_MTP", "SWE_SR49_FIXED"):
+    for key in ("SWE_PAIRED_PREFIX", "SWE_R3", "SWE_TIE", "SWE_MTP", "SWE_SR49_FIXED", "SWE_D2_PATTERN"):
         env.pop(key, None)
     if trial:
         if not limit or limit["kind"] != kind:
             raise ValueError("All new trials require a matching document cutoff")
         env.update(SWE_R3="1", SWE_TIE=str(int(trial["tied"])), SWE_MTP=str(int(trial["mtp"])))
+        if "pattern" in trial:
+            env["SWE_D2_PATTERN"] = trial["pattern"]
         peak = trial["lr"]
         floor = peak * 0.015 if wsd else peak / 10
         cmd.extend([f"optimizer={trial['optimizer']}", f"lr={peak:.9f}", f"min-lr={floor:.9f}",
