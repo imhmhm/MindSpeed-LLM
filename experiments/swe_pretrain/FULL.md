@@ -15,6 +15,12 @@ WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择
 
 **数据源与恢复**　保持 `USE_OBS=0` 使用挂载的 PFS。设置 `SWE_STAGE_CACHE=0` 可直接从 PFS 训练。仅切换存储位置时保持原检查点目录。原文与本地模板终点评分、检查点仍在 PFS。两种训练格式使用独立目录，切换格式相当于启动独立实验。
 
+**排查源清单不可见**　所有节点都要挂载同一份 `huashan_zhh_wulan_pfs`。默认根目录为 `/opt/huawei/dataset/huashan_zhh_wulan_pfs`。若平台另设挂载名，给所有节点设置 `MTP_DATASET_HOME`，指向同时包含 `ml_data/` 和 `hf_model/` 的根目录。作业还要在该根目录下写入 `outputs/flags/` 和 `ckpt/`。仅配置 OBS 地址无法满足这个入口的要求。启动脚本固定使用 `USE_OBS=0`。
+
+1. 在原作业的挂载和节点配置下设置 `JOB_INDEX=1`、`SWE_MODE=preflight`、`SWE_STAGE_CACHE=0`。逐节点检查 `SWE source`。脚本 1 的 `indexed.json` 应为 `7a6f7ca2643e…`，脚本 2 的 `ready.json` 应为 `998d4f0b69d7…`。每台都应完成清单、分片元数据和参数预检。通过后移除后两个变量即可恢复默认的本机缓存和全量训练。
+2. 日志中 `source_dir` 指向 PFS，`train_dir` 指向训练读取目录。启动时对源清单暂时不可见的情况默认重试 60 秒，可设置 `SWE_MOUNT_WAIT_SECONDS=0` 立即诊断。权限拒绝、数据版本或校验错误直接退出。失败日志会区分无法访问的目录和目录可见但文件打不开的情况。
+3. 每个节点先读 PFS 清单，再独立准备本机缓存。完成后才进入 `wisemlops/launch.py` 的 `ma_utils.BarrierContextManager`，用共享 PFS 标志同步各节点，再启动 torchrun。清单由数据发布流程事先写入。等待其他节点完成缓存复制无法补齐 PFS 清单。
+
 | 项目 | 新入口配置 |
 |---|---|
 | 模型 | d2，12 层，宽度 512，FFN 680，64,509 行 AILab 词表。主干 22,798,592，单份词表 33,028,608，总计 55,827,200 个参数 |

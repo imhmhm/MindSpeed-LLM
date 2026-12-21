@@ -24,6 +24,9 @@ rank=${VC_TASK_INDEX:-0}
 [[ "$MA_NUM_GPUS" =~ ^[1-9][0-9]*$ && "$nodes" =~ ^[1-9][0-9]*$ && "$rank" =~ ^[0-9]+$ ]] || exit 2
 (( rank < nodes )) || exit 2
 world=$(( MA_NUM_GPUS * nodes ))
+if [[ ${USE_OBS:-0} != 0 ]]; then
+    echo "SWE requires a mounted PFS for data, flags and checkpoints. Overriding USE_OBS=$USE_OBS to 0." >&2
+fi
 export USE_OBS=0 MIND_SPEED_LOG_LEVEL=ERROR
 export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050 HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
 export SWE_LOSS=swarm SWE_ATTENTION=split TASK_QUEUE_ENABLE=2 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -34,7 +37,7 @@ export SWE_DEV="$base/swe_dev_local" SWE_UPSTREAM="$base/swe_reference"
 mode=${SWE_MODE:-full}
 case "$mode" in full|probe|preflight) ;; *) exit 2 ;; esac
 export SWE_DATA_FORMAT=${SWE_DATA_FORMAT:-packed}
-stage=()
+stage=(--mount-wait "${SWE_MOUNT_WAIT_SECONDS:-60}")
 case "$SWE_DATA_FORMAT" in
     packed) dataset=swe_pretrain_21mix; prefix=part-000.ids.u16; suffix= ;;
     indexed) dataset=swe_pretrain_21mix_indexed; prefix=part-000_text_document; suffix=_indexed; stage+=(--indexed) ;;
@@ -45,7 +48,7 @@ if [[ ${SWE_STAGE_CACHE:-0} == 1 ]]; then
     export SWE_DATA=/cache/inputs/swe22_r2
     stage+=(--stage "$SWE_DATA")
 fi
-echo "SWE node=$rank mode=$mode stage_cache=${SWE_STAGE_CACHE:-0} train_dir=$SWE_DATA/ml_data__ailab_swe_r2/$dataset"
+echo "SWE node=$rank mode=$mode stage_cache=${SWE_STAGE_CACHE:-0} source_dir=$base/$dataset train_dir=$SWE_DATA/ml_data__ailab_swe_r2/$dataset"
 if [[ "$profile" == d2_tied_nomtp ]]; then
     stage+=(--emit-prefix)
     if [[ "$mode" != preflight && "$nodes" -gt 1 ]]; then

@@ -1,11 +1,15 @@
 """Validate the completed release, compute one epoch with a loss-masked tail, optionally stage locally."""
 
 import argparse
+import errno
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
+import socket
+import stat
 import sys
 import tempfile
 import time
@@ -38,23 +42,75 @@ def stage_file(source, path, size, sha):
     return size
 
 
-def prepare(home, world, cache=None, indexed=False, emit_prefix=False):
+def source_diagnostic(home, release):
+    """Identify the first inaccessible component without creating anything on PFS."""
+    detail = ""
+    for directory in reversed(release.parents):
+        if not directory.is_relative_to(home):
+            continue
+        try:
+            if not stat.S_ISDIR(directory.stat().st_mode):
+                return f"not a directory: {directory}"
+        except OSError as exc:
+            detail = f"first inaccessible directory: {exc}"
+            break
+    if not detail:
+        detail = f"source directory visible: {release.parent}"
+    mounts = Path("/opt/huawei/dataset")
+    if home.is_relative_to(mounts):
+        try:
+            detail += f"; entries under {mounts}: {sorted(p.name for p in mounts.iterdir())[:30]}"
+        except OSError as exc:
+            detail += f"; cannot list mounts: {exc}"
+    return detail
+
+
+def read_release(home, release, wait_seconds):
+    """Wait only for transient mount errors. Never use a local manifest as the authority."""
+    check(wait_seconds >= 0, "SWE_MOUNT_WAIT_SECONDS must be nonnegative")
+    node = os.environ.get("VC_TASK_INDEX", "0")
+    prefix = f"SWE source node={node} host={socket.gethostname()} MTP_DATASET_HOME={home}"
+    start = time.monotonic()
+    waiting = False
+    while True:
+        try:
+            data = release.read_bytes()
+            break
+        except OSError as exc:
+            left = wait_seconds - (time.monotonic() - start)
+            if left <= 0 or exc.errno not in (errno.ENOENT, errno.ESTALE, errno.EAGAIN, errno.ETIMEDOUT):
+                raise RuntimeError(
+                    f"{prefix} cannot read PFS manifest before cache copy: {exc}. "
+                    f"{source_diagnostic(home, release)}. Check the mount on every node. "
+                    "Set MTP_DATASET_HOME to the mounted PFS root containing ml_data and hf_model."
+                ) from exc
+            if not waiting:
+                print(f"{prefix} waiting up to {wait_seconds}s for {release}: {exc}", file=sys.stderr, flush=True)
+                waiting = True
+            time.sleep(min(3, left))
+    sha = hashlib.sha256(data).hexdigest()
+    print(f"{prefix} manifest={release.name} sha256={sha} elapsed={time.monotonic()-start:.1f}s",
+          file=sys.stderr, flush=True)
+    return data, sha
+
+
+def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wait=0):
     tag = "ailab_swe_r2"
     source = home / "ml_data" / ("ml_data__" + tag)
     train = source / ("swe_pretrain_21mix_indexed" if indexed else "swe_pretrain_21mix")
     release = train / ("indexed.json" if indexed else "ready.json")
-    check(release.is_file(), "Full release has not passed verification. Missing " + str(release))
-    info = json.loads(release.read_text())
+    raw, release_sha = read_release(home, release, mount_wait)
+    info = json.loads(raw)
     if indexed:
         check(
-            info["format"] == "megatron-swe-v1" and digest(release) == INDEXED_SHA256,
+            info["format"] == "megatron-swe-v1" and release_sha == INDEXED_SHA256,
             "Wrong indexed release",
         )
         m = info["train"]
         manifest_hash = info["source_sha256"]
     else:
         m = info
-        manifest_hash = digest(release)
+        manifest_hash = release_sha
     check(
         manifest_hash == "998d4f0b69d79b9001d81c97fd448fb22138c562eefbf7f22533335cc1699043",
         "The release differs from the audited 21-source R2 epoch",
@@ -184,8 +240,9 @@ if __name__ == "__main__":
     p.add_argument("--stage", type=Path)
     p.add_argument("--indexed", action="store_true")
     p.add_argument("--emit-prefix", action="store_true")
+    p.add_argument("--mount-wait", type=int, default=0)
     a = p.parse_args()
-    plan = prepare(a.home, a.world, a.stage, a.indexed, a.emit_prefix)
+    plan = prepare(a.home, a.world, a.stage, a.indexed, a.emit_prefix, a.mount_wait)
     print(json.dumps(plan), file=sys.stderr, flush=True)
     fields = [plan["steps"], plan["save_interval"], plan["actual_tokens"], plan["manifest_sha256"][:12]]
     if a.emit_prefix:
