@@ -1,11 +1,16 @@
 """Read a real 120-step native checkpoint before continuing each short trial."""
 
 import json
+import sys
 from full_plan import check
-from local_wave import get_checkpoint
+from local_wave import FRAMEWORK, get_checkpoint
 
 
 def verify_probe(save, folder, trial, audit):
+    # The scheduler often runs from the experiment ledger, outside the framework.
+    # Native checkpoint metadata includes Megatron types during unpickling.
+    if str(FRAMEWORK) not in sys.path:
+        sys.path.insert(0, str(FRAMEWORK))
     import torch
 
     path = get_checkpoint(save, 120)
