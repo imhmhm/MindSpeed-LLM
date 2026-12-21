@@ -27,10 +27,10 @@ def comparison(row):
     return dict(row, trial=trial, index=row["index"] + 100)
 
 
-def select(rows, metrics):
+def select(rows, metrics, arms=ARMS):
     """Use the two-seed mean for selection and the same 3668 run for the paired contrast."""
     chosen = []
-    for arm in ARMS:
+    for arm in arms:
         groups = {}
         for j in rows:
             if j["kind"] != "ailab" or j["arm"] != arm or j["trial"]["stage"] not in (0, 4):
@@ -46,6 +46,33 @@ def select(rows, metrics):
 
         chosen.append(comparison(min(groups.values(), key=metric)[3668]))
     return chosen
+
+
+def run_d2(dest, rows, execute):
+    """Called with the R3 scheduler and quality locks held after the d2-only cosine sweep."""
+    check(read(dest / "audit/sr49_schedule.json")["verified"], "Missing fixed-step LR audit")
+    check(read(dest / "audit/wise_args.json")["wsd_rendered"] > 0, "Missing WSD launcher audit")
+    expected = [j for j in read(dest / "shortlist.json")["jobs"] if j["arm"] == "d2"]
+    metrics = read(dest / "analysis_2b_d2.json")["runs"]
+    check(rows == expected and len(metrics) == len(rows), "Incomplete d2 cosine controls")
+    for j in rows:
+        check(score(dest, j) == metrics[j["trial"]["name"]]["bpb"], "Changed cosine control")
+    jobs = select(rows, metrics, arms=("d2",))
+    plan = dest / "stage5_d2.json"
+    if plan.is_file():
+        check(read(plan)["jobs"] == jobs, "Changed d2 WSD plan")
+    else:
+        base.dump(plan, dict(jobs=jobs))
+    execute(jobs)
+    j, = jobs
+    name, control = j["trial"]["name"], j["trial"]["control"]
+    bpb = score(dest, j)
+    check(bpb is not None, "Missing WSD Dev score")
+    base.dump(dest / "analysis_wsd_d2.json", {name: dict(
+        control=control, wsd_bpb=bpb, cosine_bpb=metrics[control]["bpb"],
+        wsd_minus_cosine=interval(load(dest / name / "original"), load(dest / control / "original")),
+        timing=read(dest / name / "timings.json"),
+    )})
 
 
 def main():

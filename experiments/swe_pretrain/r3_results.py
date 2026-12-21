@@ -30,7 +30,8 @@ def interval(left, right):
     )
 
 
-def analyze(folder, rows, tier):
+def analyze(folder, rows, tier, arms=ARMS):
+    check(arms in (ARMS, ("d2",)) and {j["arm"] for j in rows} == set(arms), "Unexpected arms")
     records, dev, comparisons = {}, {}, {}
     for j in rows:
         tr = j["trial"]
@@ -66,7 +67,7 @@ def analyze(folder, rows, tier):
     seeds = sorted({j["seed"] for j in rows})
     for kind in KINDS:
         leaders = {}
-        for arm in ARMS:
+        for arm in arms:
             for seed in seeds:
                 base = f"{kind}_{arm}_{tier}_s{seed}_adam3"
                 for label in ("tied", "nomtp"):
@@ -98,6 +99,8 @@ def analyze(folder, rows, tier):
                     return table[rate][seed]
 
                 compare(winner("muon-legacy"), winner("adam"))
+        if len(arms) == 1:
+            continue
         for opt in OPTS:
             peaks = {a: leaders[a, opt][0] for a in ARMS}
             strong = len(seeds) == 2 and len(set(peaks.values())) > 1
@@ -117,7 +120,8 @@ def analyze(folder, rows, tier):
         lr_review=lr_review,
         comparisons=comparisons,
     )
-    out = folder / f"analysis_{tier}.json"
+    suffix = "_d2" if arms == ("d2",) else ""
+    out = folder / f"analysis_{tier}{suffix}.json"
     tmp = out.with_suffix(".tmp")
     tmp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     tmp.replace(out)

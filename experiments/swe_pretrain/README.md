@@ -2,6 +2,10 @@
 
 This experiment compares the published single-pass Inkling 2 Mini backbone with a d2 hybrid of similar non-embedding size. The current matrix crosses the two backbones with AILab digit/CJK and the author’s CopyTikTok. Each model has untied input and output embeddings. Both arms train with native Megatron DP, AdamW, and the same role/copy, conjugate-CE and two tool-MTP losses. The 3/91 result in the blog uses the published 62.88B-token checkpoint and a separate execution harness.
 
+## Local R3 queue
+
+Run `python experiments/swe_pretrain/r3_matrix.py "$ROOT"` from the framework checkout to resume a stopped local queue. The scheduler reads `$ROOT/results/swe_pretrain/r3/active_scope.json` at startup. For a d2-only 2B pass after the full 0.4B matrix, the file contains `{"tier":"2b","active":["d2"],"paused":["inkling"]}`. Keep the original shortlist and checkpoint directories intact. The filtered queue reuses completed scores, writes `analysis_2b_d2.json`, then schedules one fixed-step AILab WSD comparison and stops. The two-backbone schedule remains available when no scope file exists.
+
 ## Current 21-source release
 
 Use the [full-data MTP job and local reproduction instructions](FULL.md) for the December 17 experiment. It uses the updated AILab digit/CJK tokenizer and tool template and an original-format CopyTikTok control. The primary AgenticBPB uses the unmodified published evaluation texts. The older general80 experiment below remains reproducible as an independent baseline.

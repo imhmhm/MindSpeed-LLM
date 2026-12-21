@@ -192,6 +192,18 @@ def execute(rows):
 
 
 def launch(opts, plan):
+    scope = dest / "active_scope.json"
+    selection = read(scope) if scope.is_file() else None
+    if selection is not None:
+        check(
+            selection["active"] == ["d2"] and selection["paused"] == ["inkling"]
+            and selection["tier"] == "2b" and not opts.follow,
+            "Invalid 2B queue selection",
+        )
+        # A restart of a paused matrix must never relaunch an earlier Inkling job.
+        check((r2 / OLD / "original/summary.json").is_file(), "Missing archived R2 score")
+        check(all(score(dest, j) is not None for j in plan["jobs"]), "Incomplete 0.4B archive")
+        (dest / "d2_schedule").mkdir(exist_ok=True)
     check(read(dest / "audit/wise_args.json")["passed"], "WiseMLOps argument audit")
     for kind in ("copy", "ailab"):
         check(read(dest / "audit" / ("cpu_" + kind + ".json"))["passed"], "CPU checks")
@@ -223,6 +235,20 @@ def launch(opts, plan):
         check(read(previous)["jobs"] == long, "2B shortlist changed")
     else:
         base.dump(previous, selected)
+    check((read(scope) if scope.is_file() else None) == selection, "Active scope changed during startup")
+    if selection is not None:
+        active = [j for j in long if j["arm"] == "d2"]
+        check(len(active) * 2 == len(long), "Incomplete d2 shortlist")
+        base.dump(dest / "d2_schedule/selected.json", dict(jobs=active, estimated=estimates(r2, active)))
+        status("shortlist", runs=len(active), paused="inkling", peaks=choices)
+        execute(active)
+        analyze(dest, active, "2b", arms=("d2",))
+        status("d2_cosine_complete", paused="inkling", next="d2_fixed_wsd")
+        from r3_stage5 import run_d2
+
+        run_d2(dest, active, execute)
+        status("d2_complete", paused="inkling", cosine=len(active), wsd=1)
+        return
     status("shortlist", runs=len(long), peaks=choices)
     execute(long)
     analyze(dest, long, "2b")
