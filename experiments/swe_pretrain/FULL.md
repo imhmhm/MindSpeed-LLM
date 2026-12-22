@@ -2,7 +2,7 @@
 
 ## R3 云上 d2，AdamW、首尾共享、无 MTP
 
-WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，在所有节点挂载可写任务盘及只读预热盘 `warmup_huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B。脚本 1 沿用原普通 PFS 检查点，脚本 2 如需避开普通 PFS，使用下方 Turbo 配置。所有节点使用同一环境变量 `JOB_INDEX`，后续切换实验只改编号。
+WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，在所有节点挂载可写任务盘及只读预热盘 `warmup_huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B。脚本 1、2 和历史云上入口均默认使用 Turbo 任务目录。所有节点使用同一环境变量 `JOB_INDEX`，后续切换实验只改编号。
 
 | 环境变量 | 读取格式 | 实验脚本 | 预热盘数据子目录 |
 |---|---|---|---|
@@ -17,7 +17,7 @@ WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择
 
 | 变量或参数 | 路径和用途 |
 |---|---|
-| `MTP_DATASET_HOME` | `/opt/huawei/dataset/huashan_zhh_wulan_pfs`，可读写 |
+| `MTP_DATASET_HOME` | `/opt/huawei/dataset/huashan_zhh_wulan_turbo/swe_cloud`，可读写 |
 | `WARMUP_MTP_DATASET_HOME` | `/opt/huawei/dataset/warmup_huashan_zhh_wulan_pfs`，只读 |
 | `mount_dataset_mtp_task` | `$MTP_DATASET_HOME`，读词表，写同步标志、检查点、探针日志和评分 |
 | `mount_dataset_ml_data` | `$WARMUP_MTP_DATASET_HOME/ml_data`，读取发布清单、训练和验证分片、两套 Dev 和参考代码 |
@@ -25,17 +25,26 @@ WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择
 
 平台已预热 `ml_data__ailab_swe_r2` 和 `ml_data__copytiktok_swe_r2`。这两个编号都训练 AILab。脚本 1 查验 `indexed.json`（SHA-256 前缀 `7a6f7ca2643e`）和 436 个训练与验证文件。脚本 2 查验 `ready.json`（`998d4f0b69d7`）和 216 个训练文件。预检核对清单、文件大小、原生索引哈希、词表、模板、参考代码和 Dev。不会逐节点重读整库计算载荷哈希。预热清单不可见时默认重试 60 秒，`SWE_MOUNT_WAIT_SECONDS=0` 可立即诊断。请核对 `SWE source` 的预热盘路径和清单。不会回退到普通盘的数据副本。
 
-### 脚本 2 在 Turbo 上启动
+### Turbo 任务目录与检查点
 
-普通 PFS 在个别节点缺少整个 `hf_model` 目录。脚本 2 尚未产出检查点，建议这次统一使用已准备的 Turbo 任务目录。挂载 `huashan_zhh_wulan_turbo` 和 `warmup_huashan_zhh_wulan_pfs`，在所有节点设置相同的环境变量。
+平台挂载 `huashan_zhh_wulan_turbo` 和 `warmup_huashan_zhh_wulan_pfs` 即可。脚本默认设置 `USE_OBS=0`，从预热盘读取训练、验证分片和参考代码，从 Turbo 读取词表和检查点。作业环境中手动设置的 `MTP_DATASET_HOME` 优先，克隆旧任务时请移除指向普通 PFS 的旧值。所有节点使用同一根目录，程序不会跨盘搜索或切换保存位置。
 
 ```bash
 JOB_INDEX=2
-MTP_DATASET_HOME=/opt/huawei/dataset/huashan_zhh_wulan_turbo/swe_cloud
 SWE_MODE=full
 ```
 
-训练、验证分片继续从只读预热盘读取。词表、同步标志、Megatron 缓存、检查点及评分均使用 Turbo。仅测速可设置 `SWE_MODE=probe`，仅检查存储和参数可设 `SWE_MODE=preflight`。续训时保持同一任务根目录。程序不会跨盘寻找检查点。脚本 1 如需访问已完成的 Indexed 训练，继续使用默认普通 PFS。
+仅测速可设置 `SWE_MODE=probe`，仅预检可设 `SWE_MODE=preflight`。原 32 卡脚本 1 的第 74,767 步终点、训练配方、探针与两套评分已在 Turbo 留存，经逐文件校验和 CPU 回读。原始完整记录和中间检查点保留在普通 PFS，历史评分中的路径指向当时的实际来源。同名同拓扑再次启动会识别终点，独立实验需设新的 `SWE_RUN_ID`。
+
+### WiseMLOps 原版与 SWE 的保存逻辑
+
+| 项目 | 原版 `wisemlops/launch.py` | 当前 SWE 云上脚本 |
+|---|---|---|
+| 目标位置 | `USE_OBS=0` 选 `mount_dataset_mtp_task`，`1` 选 `huashan_obs_mtp_task` | `USE_OBS=0`，任务根默认在 Turbo |
+| 检查点 | 两种模式均先写 `/cache/outputs/ckpt/mcore/<job_name>`。开启 `sync_ckpt.enable` 后默认同步到任务根下同级目录 `ckpt/mcore/<job_name>`，也能单独指定 `src`、`dst` | `train.py` 将 `--save` 和续训 `--load` 指向 `$SWE_SAVE`，即 `$MTP_DATASET_HOME/ckpt/mcore/<run_id>`。关闭 `sync_ckpt`，直接读写该目录 |
+| 日志 | 启用同步时，退出阶段将平台日志、TensorBoard、SwanLab 归档到目标目录下的 `0_logs`、`tensorboard`、`swanlab` | R3 的探针先写本机 `probe.log`，完成后逐节点归档到 `$SWE_SAVE/probe_logs/`。正式训练输出到平台，关闭 TensorBoard 和 SwanLab，未自动归档全程平台日志 |
+
+原版 `SyncCKPT.copy_ckpt` 按 `interval` 定期检查，0.5B 参考作业配置为 60 秒。至少有两份本地 `iter_*` 时，每轮只复制最旧的一份，成功后删除该份本地目录。最新检查点与迭代号文件由 `exit()` 收尾同步。日志在同一收尾阶段复制。进程被强制终止时，最新检查点和日志可能来不及归档。数据选项 `copy_data_to_cache` 不控制上述同步。
 
 ### 词表预检和节点故障
 
@@ -43,7 +52,7 @@ SWE_MODE=full
 
 各节点在同一任务根目录的 `ckpt/mcore`、`outputs/flags` 和 `megatron_data_cache` 写入、回读并清理唯一临时文件。上述三个目录已在普通 PFS 和 Turbo 任务根准备好。预检成功时输出 `SWE storage` 和 `read_write_ok`。预热盘清单、整套词表、任务目录各自的可见性等待上限由 `SWE_MOUNT_WAIT_SECONDS` 控制，默认各 60 秒。预检只验证本节点的读写。实际启动时，`ma_utils` 检查共享就绪标志，SWE 作业缺少节点时默认最多等待 300 秒并列出未就绪的节点。`WISEMLOPS_BARRIER_TIMEOUT_SECONDS` 可调整此上限，其他作业默认值 0 维持原行为。
 
-### 第 120 步旧作业恢复
+### 历史记录 · 第 120 步旧作业恢复（已完成）
 
 原 32 卡 Indexed 作业在第 120 步保存成功，旧脚本只保留了节点 0 的 `probe.log`。MindSpeed 的 `print_rank_last` 在全局 rank 31 输出逐步指标。旧日志无法计算该窗口的稳态吞吐。
 
@@ -74,7 +83,7 @@ SWE_MODE=full
 
 ## R2 历史云上入口
 
-分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`。在 WiseMLOps 选择本分支，同时挂载 `huashan_zhh_wulan_pfs` 与只读预热盘 `warmup_huashan_zhh_wulan_pfs`，入口使用 `wisemlops/jobs/mtp_pretrain_ailab_swe_22m.sh`。发布清单 SHA-256 前 12 位为 `998d4f0b69d7`。默认训练 22.8M 非词表参数的 d2，使用新版 AILab 严格逐位数字、广义 CJK、加 80 词的 64,509 行词表。完整训练只读一次 21 路混合语料。切换到单遍 Inkling 2 Mini 时设置 `SWE_ARM=inkling`。
+分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`。在 WiseMLOps 选择本分支，同时挂载 `huashan_zhh_wulan_turbo` 与只读预热盘 `warmup_huashan_zhh_wulan_pfs`，入口使用 `wisemlops/jobs/mtp_pretrain_ailab_swe_22m.sh`。发布清单 SHA-256 前 12 位为 `998d4f0b69d7`。默认训练 22.8M 非词表参数的 d2，使用新版 AILab 严格逐位数字、广义 CJK、加 80 词的 64,509 行词表。完整训练只读一次 21 路混合语料。切换到单遍 Inkling 2 Mini 时设置 `SWE_ARM=inkling`。
 
 ### R2 启动与恢复
 
@@ -88,7 +97,7 @@ SWE_MODE=full
 | `SWE_RUN_ID` | 可选的独立实验名。默认含结构、清单摘要、总卡数及种子。复现实验用新名，恢复时保持原名。 |
 | `SWE_EVAL=0` | 只训练。可用相同参数恢复已完成的作业并打开评分。 |
 
-控制台出现 `SWE arm=...` 后可读取本次实际总步数及保存目录。PFS 直接写入 `ckpt/mcore/<run_id>`。训练器在加载前检查 recipe，避免混用分词器、结构、日程或数据。每约 2B 个位置保存一次，退出与结束时另存。最后一个全局批次向上取整，用第 9 类屏蔽补齐位置，不重复采样。已存在的同名终点会跳过训练。
+控制台出现 `SWE arm=...` 后可读取本次实际总步数及保存目录。检查点直接写入 Turbo 任务目录下的 `ckpt/mcore/<run_id>`。训练器在加载前检查 recipe，避免混用分词器、结构、日程或数据。每约 2B 个位置保存一次，退出与结束时另存。最后一个全局批次向上取整，用第 9 类屏蔽补齐位置，不重复采样。已存在的同名终点会跳过训练。
 
 ### 一遍 21 路数据的训练预算
 
@@ -106,7 +115,7 @@ SWE_MODE=full
 
 ## 数据和评测
 
-以下路径均相对 `/opt/huawei/dataset/huashan_zhh_wulan_pfs`。本机使用 `/cache/swe22_r2` 下的快照，目录少一级 `ml_data/`。
+以下为发布源，路径相对 `/opt/huawei/dataset/huashan_zhh_wulan_pfs`。云上读取使用前述预热盘和 Turbo 目录。本机使用 `/cache/swe22_r2` 下的快照，目录少一级 `ml_data/`。
 
 - `hf_model/ailab_swe_r2/` 保存词表、JSON 工具模板、HF 配置和共轭表。工具返回按新版默认值 user_grouped 序列化。HF 导出设置 `split_special_tokens=true`，分隔符由原生 SentencePiece 识别，代码字符串中的字面量 `<s>` 不会成为文档分隔符。
 - `ml_data/ml_data__ailab_swe_r2/swe_pretrain_21mix/ready.json` 为全量发布标记。每个 part 包含小端 uint16 输入 ID、uint8 未移位角色标签和文档索引。按顺序连续读取，单条会话不会跨文件，训练行可以跨文件。索引中的 offset 是分片内 token 偏移。配套分片按 SHA-256 回读验收后才发布 ready.json。prefix_2b.json 仅供本机初选和复验。

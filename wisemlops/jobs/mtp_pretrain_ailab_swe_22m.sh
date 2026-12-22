@@ -28,7 +28,7 @@ export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
 export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
 
 export USE_OBS=0
-MTP_DATASET_HOME="${MTP_DATASET_HOME:-/opt/huawei/dataset/huashan_zhh_wulan_pfs}"
+MTP_DATASET_HOME="${MTP_DATASET_HOME:-/opt/huawei/dataset/huashan_zhh_wulan_turbo/swe_cloud}"
 WARMUP_MTP_DATASET_HOME="${WARMUP_MTP_DATASET_HOME:-/opt/huawei/dataset/warmup_huashan_zhh_wulan_pfs}"  ## 预热盘挂载
 export MIND_SPEED_LOG_LEVEL=ERROR
 

@@ -56,6 +56,9 @@ def render(argv):
         check(
             os.environ["USE_OBS"] == "0"
             and cfg.copy_data_to_cache is False
+            and cfg.sync_ckpt.enable is False
+            and cfg.enable_tensorboard is False
+            and cfg.enable_swanlab is False
             and Path(cfg.mount_dataset_mtp_task) == task
             and Path(cfg.mount_dataset_ml_data) == Path(os.environ["SWE_DATA"])
             and get("tokenizer-name-or-path") == os.environ["SWE_TOKENIZER_DIR"]
@@ -65,7 +68,7 @@ def render(argv):
             and Path(os.environ["SWE_DEV"]) == data / "swe_dev_local"
             and Path(os.environ["SWE_UPSTREAM"]) == data / "swe_reference"
             and path.parent == data / ("swe_pretrain_21mix_indexed" if indexed else "swe_pretrain_21mix"),
-            "Wrong warmup, cache or checkpoint paths",
+            "Wrong warmup, cache, checkpoint or logging configuration",
         )
         check((Path(str(path) + ".bin") if indexed else path).is_file(), "Incorrect training path")
         check(
@@ -128,6 +131,9 @@ def render(argv):
                     tokenizer=get("tokenizer-name-or-path"),
                     data_cache=get("data-cache-path"),
                     copy_data_to_cache=cfg.copy_data_to_cache,
+                    sync_ckpt=cfg.sync_ckpt.enable,
+                    tensorboard=cfg.enable_tensorboard,
+                    swanlab=cfg.enable_swanlab,
                     seed=int(get("seed")),
                     limit=limit,
                     flags=required,
