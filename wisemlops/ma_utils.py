@@ -82,6 +82,10 @@ class BarrierContextManager:
         self.node_rank = node_rank  # original node_rank before rerank
         self.sleep = sleep
         self.rerank_node = rerank_node
+        # Opt-in for jobs where a missing worker mount can leave peers waiting indefinitely.
+        self.timeout = int(os.getenv("WISEMLOPS_BARRIER_TIMEOUT_SECONDS", "0"))
+        if self.timeout < 0:
+            raise ValueError("WISEMLOPS_BARRIER_TIMEOUT_SECONDS must be nonnegative")
         if self.flag_path:
             self.flag_node = os.path.join(self.flag_path, f"{self.node_rank:03d}")
         else:
@@ -151,13 +155,24 @@ class BarrierContextManager:
             
     def __exit__(self, exc_type, exc_val, exc_tb):
         if self.flag_node:
+            if self.timeout and exc_type is not None:
+                return False
             timestamp = datetime.now().strftime("%y%m%d_%H%M%S")
             mox.file.make_dirs(os.path.join(self.flag_node, timestamp))
-            ready = self.all_nodes_pre_tasks_ready()
-            while not ready:
-                print(f"Not ready for executing the following commands, sleep for {self.sleep} secs.", flush=True)
-                time.sleep(self.sleep)
-                ready = self.all_nodes_pre_tasks_ready()
+            deadline = time.monotonic() + self.timeout
+            while not self.all_nodes_pre_tasks_ready():
+                delay = self.sleep
+                if self.timeout:
+                    delay = min(delay, deadline - time.monotonic())
+                    if delay <= 0:
+                        missing = [i for i in range(self.nnodes)
+                                   if not mox.file.exists(os.path.join(self.flag_path, f"{i:03d}"))]
+                        if not missing:
+                            break
+                        raise TimeoutError(f"Worker {self.node_rank} timed out waiting for workers {missing} "
+                                           f"under {self.flag_path}. Check their preflight and shared mount.")
+                print(f"Not ready for executing the following commands, sleep for {delay} secs.", flush=True)
+                time.sleep(delay)
 
 
 def _download_obs_ckpt_to_load(tp_size, pp_size,

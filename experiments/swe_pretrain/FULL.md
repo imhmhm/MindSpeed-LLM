@@ -2,7 +2,7 @@
 
 ## R3 云上 d2，AdamW、首尾共享、无 MTP
 
-WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，同时挂载 `huashan_zhh_wulan_pfs` 与只读预热盘 `warmup_huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B。所有节点使用同一环境变量 `JOB_INDEX`，后续切换实验只改编号。
+WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，在所有节点挂载可写任务盘及只读预热盘 `warmup_huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B。脚本 1 沿用原普通 PFS 检查点，脚本 2 如需避开普通 PFS，使用下方 Turbo 配置。所有节点使用同一环境变量 `JOB_INDEX`，后续切换实验只改编号。
 
 | 环境变量 | 读取格式 | 实验脚本 | 预热盘数据子目录 |
 |---|---|---|---|
@@ -25,13 +25,23 @@ WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择
 
 平台已预热 `ml_data__ailab_swe_r2` 和 `ml_data__copytiktok_swe_r2`。这两个编号都训练 AILab。脚本 1 查验 `indexed.json`（SHA-256 前缀 `7a6f7ca2643e`）和 436 个训练与验证文件。脚本 2 查验 `ready.json`（`998d4f0b69d7`）和 216 个训练文件。预检核对清单、文件大小、原生索引哈希、词表、模板、参考代码和 Dev。不会逐节点重读整库计算载荷哈希。预热清单不可见时默认重试 60 秒，`SWE_MOUNT_WAIT_SECONDS=0` 可立即诊断。请核对 `SWE source` 的预热盘路径和清单。不会回退到普通盘的数据副本。
 
+### 脚本 2 在 Turbo 上启动
+
+普通 PFS 在个别节点缺少整个 `hf_model` 目录。脚本 2 尚未产出检查点，建议这次统一使用已准备的 Turbo 任务目录。挂载 `huashan_zhh_wulan_turbo` 和 `warmup_huashan_zhh_wulan_pfs`，在所有节点设置相同的环境变量。
+
+```bash
+JOB_INDEX=2
+MTP_DATASET_HOME=/opt/huawei/dataset/huashan_zhh_wulan_turbo/swe_cloud
+SWE_MODE=full
+```
+
+训练、验证分片继续从只读预热盘读取。词表、同步标志、Megatron 缓存、检查点及评分均使用 Turbo。仅测速可设置 `SWE_MODE=probe`，仅检查存储和参数可设 `SWE_MODE=preflight`。续训时保持同一任务根目录。程序不会跨盘寻找检查点。脚本 1 如需访问已完成的 Indexed 训练，继续使用默认普通 PFS。
+
 ### 词表预检和节点故障
 
-每个节点都要能读取普通盘的 `$MTP_DATASET_HOME/hf_model/ailab_swe_r2/`。预热盘的 `ready.json` 或 `indexed.json` 只证明数据清单可见。普通盘还承载跨节点同步标记和检查点，必须在所有节点挂载并可写。
+每个节点先检查 `$MTP_DATASET_HOME/hf_model/ailab_swe_r2`。目录或文件缺失、挂载暂不可用时，立即尝试 `$SWE_TOKENIZER_MIRROR_HOME/hf_model/ailab_swe_r2`。镜像根目录默认是 `/opt/huawei/dataset/huashan_zhh_wulan_turbo/swe_cloud`。程序从同一来源完整读取 [SHA-256 清单](tokenizer_sha256.json) 中的 9 个文件，权限或哈希错误直接退出。每个节点打印 `SWE tokenizer`、实际来源和 `verified=9`。探针与正式训练共用本次校验的节点本地副本。训练结束后自动清理。
 
-脚本 1、2 在启动训练前按 [SHA-256 清单](tokenizer_sha256.json) 校验 9 个文件，包括词表、模板、配置、共轭表与 HF 代码。清单读取和词表读取分别有 `SWE_MOUNT_WAIT_SECONDS` 秒的等待预算，默认各 60 秒。9 个词表文件共用一个预算。遇到文件暂不可见或挂载超时会重试，权限或哈希错误直接退出。失败时检查具体节点、`MTP_DATASET_HOME`、首个不可访问的目录和实际挂载列表。
-
-成功时每个节点打印 `SWE tokenizer node=… verified=9`。探针与正式训练共用该节点本次启动时校验过的词表副本，退出时清理。训练数据继续直接读取预热盘。单独预检用 `SWE_MODE=preflight`，从头训练脚本 2 用 `JOB_INDEX=2` 和 `SWE_MODE=full`。两种格式的检查点各自独立。
+各节点在同一任务根目录的 `ckpt/mcore`、`outputs/flags` 和 `megatron_data_cache` 写入、回读并清理唯一临时文件。上述三个目录已在普通 PFS 和 Turbo 任务根准备好。预检成功时输出 `SWE storage` 和 `read_write_ok`。预热盘清单、整套词表、任务目录各自的可见性等待上限由 `SWE_MOUNT_WAIT_SECONDS` 控制，默认各 60 秒。预检只验证本节点的读写。实际启动时，`ma_utils` 检查共享就绪标志，SWE 作业缺少节点时默认最多等待 300 秒并列出未就绪的节点。`WISEMLOPS_BARRIER_TIMEOUT_SECONDS` 可调整此上限，其他作业默认值 0 维持原行为。
 
 ### 第 120 步旧作业恢复
 

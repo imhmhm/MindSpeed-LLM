@@ -15,6 +15,8 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+TRANSIENT_ERRORS = (errno.ENOENT, errno.ESTALE, errno.EAGAIN, errno.ETIMEDOUT)
+
 
 def digest(path):
     with path.open("rb") as f:
@@ -75,7 +77,7 @@ def read_mounted(home, path, deadline, mount_name, hint):
             return path.read_bytes()
         except OSError as exc:
             left = deadline - time.monotonic()
-            if left <= 0 or exc.errno not in (errno.ENOENT, errno.ESTALE, errno.EAGAIN, errno.ETIMEDOUT):
+            if left <= 0 or exc.errno not in TRANSIENT_ERRORS:
                 raise RuntimeError(
                     f"{prefix} cannot read {path}: {exc}. {source_diagnostic(home, path)}. {hint}"
                 ) from exc
@@ -99,22 +101,50 @@ def read_release(home, release, wait_seconds, mount_name="MTP_DATASET_HOME"):
     return data, sha
 
 
-def prepare_tokenizer(home, manifest, wait_seconds, destination=None):
+def read_tokenizer_files(home, hashes, wait_seconds, mirror_home):
+    """Read one complete release. Never merge partial directories or bypass a bad digest."""
+    roots = [home]
+    if mirror_home is not None and mirror_home != home:
+        roots.append(mirror_home)
+    node = os.environ.get("VC_TASK_INDEX", "0")
+    prefix = f"SWE tokenizer node={node} host={socket.gethostname()} MTP_DATASET_HOME={home}"
+    deadline = time.monotonic() + wait_seconds
+    warned = set()
+    while True:
+        for root in roots:
+            source = root / "hf_model/ailab_swe_r2"
+            files = {}
+            try:
+                for name, expected in hashes.items():
+                    path = source / name
+                    data = path.read_bytes()
+                    check(hashlib.sha256(data).hexdigest() == expected, f"Tokenizer checksum mismatch: {path}")
+                    files[name] = data
+                return source, files
+            except OSError as exc:
+                detail = f"{prefix} cannot read {path}: {exc}. {source_diagnostic(root, path)}"
+                if exc.errno not in TRANSIENT_ERRORS:
+                    raise RuntimeError(detail) from exc
+                if root not in warned:
+                    print(detail, file=sys.stderr, flush=True)
+                    warned.add(root)
+                error = exc
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RuntimeError(
+                f"{detail}. No complete hf_model/ailab_swe_r2 release under {list(map(str, roots))}. "
+                "Check the task and Turbo mounts on this worker."
+            ) from error
+        time.sleep(min(3, left))
+
+
+def prepare_tokenizer(home, manifest, wait_seconds, destination=None, mirror_home=None):
     """Pin the complete HF release, including the Python modules loaded by AutoTokenizer."""
-    source = home / "hf_model/ailab_swe_r2"
     hashes = json.loads(Path(__file__).with_name("tokenizer_sha256.json").read_text())
     check(hashes["tokenizer.model"] == manifest["tokenizer_sha256"], "Tokenizer mismatch")
     check(hashes["chat_template.jinja"] == manifest["template_sha256"], "Template mismatch")
     start = time.monotonic()
-    files = {}
-    for name, expected in hashes.items():
-        data = read_mounted(
-            home, source / name, start + wait_seconds, "MTP_DATASET_HOME",
-            "Check the writable PFS mount containing hf_model/ailab_swe_r2 and ckpt on this node. "
-            "The read-only WARMUP_MTP_DATASET_HOME supplies ml_data only.",
-        )
-        check(hashlib.sha256(data).hexdigest() == expected, f"Tokenizer checksum mismatch: {source / name}")
-        files[name] = data
+    source, files = read_tokenizer_files(home, hashes, wait_seconds, mirror_home)
     if destination is not None:
         # The caller owns a fresh, private directory. Never merge with an old HF cache.
         destination.mkdir()
@@ -127,8 +157,43 @@ def prepare_tokenizer(home, manifest, wait_seconds, destination=None):
           file=sys.stderr, flush=True)
 
 
+def _probe_directory(directory, payload):
+    # Do not create a dummy task root on an unmounted worker-local directory.
+    f = tempfile.NamedTemporaryFile(dir=directory, prefix=".swe-check-", delete=False)
+    path = Path(f.name)
+    try:
+        with f:
+            f.write(payload)
+        check(path.read_bytes() == payload, f"Task storage readback failed: {path}")
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def check_task_storage(home, wait_seconds=0):
+    """Test actual write/read/delete on the selected task mount, never on warmup data."""
+    node = os.environ.get("VC_TASK_INDEX", "0")
+    prefix = f"SWE storage node={node} host={socket.gethostname()} MTP_DATASET_HOME={home}"
+    deadline = time.monotonic() + wait_seconds
+    for subdir in ("ckpt/mcore", "outputs/flags", "megatron_data_cache"):
+        directory = home / subdir
+        while True:
+            try:
+                _probe_directory(directory, prefix.encode())
+                break
+            except OSError as exc:
+                left = deadline - time.monotonic()
+                if left <= 0 or exc.errno not in TRANSIENT_ERRORS:
+                    raise RuntimeError(
+                        f"{prefix} cannot use shared {directory}: {exc}. {source_diagnostic(home, directory / 'probe')}. "
+                        "Check the writable task mount on every node. Never switch checkpoint roots per worker."
+                    ) from exc
+                print(f"{prefix} waiting for {directory}: {exc}", file=sys.stderr, flush=True)
+                time.sleep(min(3, left))
+    print(f"{prefix} read_write_ok=ckpt/mcore,outputs/flags,megatron_data_cache", file=sys.stderr, flush=True)
+
+
 def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wait=0, warmup_home=None,
-            tokenizer_cache=None):
+            tokenizer_cache=None, tokenizer_mirror_home=None):
     check(warmup_home is None or cache is None, "Warmup data must be read in place")
     tag = "ailab_swe_r2"
     data_home = warmup_home if warmup_home is not None else home
@@ -163,7 +228,7 @@ def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wai
         m["version"]["permutation"] == "b7cab861d476a95e69a8d5ff201e4bd446cbe21b2b570ac87cd04a4168fefcb2",
         "Bad session order",
     )
-    prepare_tokenizer(home, m, mount_wait, tokenizer_cache)
+    prepare_tokenizer(home, m, mount_wait, tokenizer_cache, tokenizer_mirror_home)
     reference = json.loads(Path(__file__).with_name("reference_sha256.json").read_text())
     for name, expected in reference.items():
         check(digest(source / "swe_reference" / name) == expected, "Wrong reference file " + name)
@@ -262,9 +327,13 @@ if __name__ == "__main__":
     p.add_argument("--emit-prefix", action="store_true")
     p.add_argument("--mount-wait", type=int, default=0)
     p.add_argument("--tokenizer-cache", type=Path)
+    p.add_argument("--tokenizer-mirror-home", type=Path)
+    p.add_argument("--check-task-storage", action="store_true")
     a = p.parse_args()
     plan = prepare(a.home, a.world, a.stage, a.indexed, a.emit_prefix, a.mount_wait, a.warmup_home,
-                   a.tokenizer_cache)
+                   a.tokenizer_cache, a.tokenizer_mirror_home)
+    if a.check_task_storage:
+        check_task_storage(a.home, a.mount_wait)
     print(json.dumps(plan), file=sys.stderr, flush=True)
     fields = [plan["steps"], plan["save_interval"], plan["actual_tokens"], plan["manifest_sha256"][:12]]
     if a.emit_prefix:

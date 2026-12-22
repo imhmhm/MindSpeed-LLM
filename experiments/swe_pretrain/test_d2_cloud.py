@@ -5,12 +5,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from d2_cloud import probe_logs, probe_stats
-from full_plan import prepare_tokenizer
+from full_plan import check_task_storage, prepare_tokenizer
 
 
 class TokenizerMountTest(unittest.TestCase):
@@ -44,6 +45,42 @@ class TokenizerMountTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "node=0 .*MTP_DATASET_HOME=.*hf_model/ailab_swe_r2/tokenizer.model"):
             prepare_tokenizer(self.home, self.meta, 0, self.dest)
         self.assertFalse(self.dest.exists())
+
+    @patch("full_plan.time.sleep")
+    def test_permanently_missing_hf_model_uses_complete_mirror(self, sleep):
+        mirror = self.home / "mirror"
+        mirror.mkdir()
+        (self.home / "hf_model").rename(mirror / "hf_model")
+        prepare_tokenizer(self.home, self.meta, 60, self.dest, mirror)
+        sleep.assert_not_called()
+        self.assertEqual({p.name: p.read_bytes() for p in self.dest.iterdir()}, self.files)
+
+    def test_partial_releases_are_not_spliced_together(self):
+        mirror = self.home / "mirror"
+        folder = mirror / "hf_model/ailab_swe_r2"
+        shutil.copytree(self.source, folder)
+        (self.source / "tokenizer_config.json").unlink()
+        (folder / "tokenizer.model").unlink()
+        with self.assertRaisesRegex(RuntimeError, "No complete"):
+            prepare_tokenizer(self.home, self.meta, 0, self.dest, mirror)
+        self.assertFalse(self.dest.exists())
+
+    def test_wrong_policy_cannot_fall_back_to_another_root(self):
+        mirror = self.home / "mirror"
+        shutil.copytree(self.source, mirror / "hf_model/ailab_swe_r2")
+        (self.source / "tokenizer_config.json").write_bytes(b"wrong")
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            prepare_tokenizer(self.home, self.meta, 0, self.dest, mirror)
+        self.assertFalse(self.dest.exists())
+
+    def test_task_storage_must_be_visible_even_with_a_tokenizer(self):
+        with self.assertRaisesRegex(RuntimeError, "ckpt/mcore"):
+            check_task_storage(self.home)
+        self.assertFalse((self.home / "ckpt").exists())
+        for folder in ("ckpt/mcore", "outputs/flags", "megatron_data_cache"):
+            (self.home / folder).mkdir(parents=True)
+        check_task_storage(self.home)
+        self.assertEqual(list(self.home.rglob(".swe-check-*")), [])
 
     @patch("full_plan.time.sleep")
     def test_permission_and_checksum_errors_fail_immediately(self, wait):

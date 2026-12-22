@@ -7,6 +7,7 @@ swe_prepare() {
     export SWE_LOSS=swarm SWE_ATTENTION=split TASK_QUEUE_ENABLE=2 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
     export SWE_ASSETS="$MTP_DATASET_HOME" SWE_DATA="$WARMUP_MTP_DATASET_HOME/ml_data"
+    export WISEMLOPS_BARRIER_TIMEOUT_SECONDS=${WISEMLOPS_BARRIER_TIMEOUT_SECONDS:-300}
     base="$SWE_DATA/ml_data__ailab_swe_r2"
     export SWE_DEV="$base/swe_dev_local" SWE_UPSTREAM="$base/swe_reference"
     export MA_NUM_GPUS=${MA_NUM_GPUS:-8}
@@ -37,7 +38,8 @@ swe_prepare() {
     swe_tokenizer_tmp=$(mktemp -d "$temp_root/swe-tokenizer.XXXXXXXX")
     trap 'rm -rf -- "$swe_tokenizer_tmp"' EXIT
     export SWE_TOKENIZER_DIR="$swe_tokenizer_tmp/ailab_swe_r2"
-    args+=(--tokenizer-cache "$SWE_TOKENIZER_DIR")
+    args+=(--tokenizer-cache "$SWE_TOKENIZER_DIR" --check-task-storage)
+    args+=(--tokenizer-mirror-home "${SWE_TOKENIZER_MIRROR_HOME:-/opt/huawei/dataset/huashan_zhh_wulan_turbo/swe_cloud}")
     local plan tokens hash prefix_json run_id
     plan=$(python experiments/swe_pretrain/full_plan.py "$MTP_DATASET_HOME" "$world" "${args[@]}")
     read -r steps interval tokens hash prefix_json <<< "$plan"
