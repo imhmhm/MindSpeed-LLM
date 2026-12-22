@@ -41,7 +41,9 @@ def render(argv):
         data = Path(cfg.mount_dataset_ml_data) / ("ml_data__" + cfg.tokenizer_tag)
         launch.resolve_data_source(cfg, str(data))
         cfg.save = os.environ["SWE_SAVE"]
-        cfg["tokenizer-name-or-path"] = str(Path(cfg.mount_dataset_mtp_task) / "hf_model" / cfg.model_name)
+        check(cfg.get("preloaded_tokenizer_dir") == os.environ["SWE_TOKENIZER_DIR"],
+              "Expected the locally verified tokenizer")
+        launch.prepare_tokenizer(cfg, cfg.mount_dataset_mtp_task)
         launch.validate(cfg)
         flags = launch.render_args(cfg)
 
@@ -56,6 +58,8 @@ def render(argv):
             and cfg.copy_data_to_cache is False
             and Path(cfg.mount_dataset_mtp_task) == task
             and Path(cfg.mount_dataset_ml_data) == Path(os.environ["SWE_DATA"])
+            and get("tokenizer-name-or-path") == os.environ["SWE_TOKENIZER_DIR"]
+            and "--preloaded_tokenizer_dir" not in flags
             and Path(get("data-cache-path")) == task / "megatron_data_cache"
             and Path(cfg.save).parent == task / "ckpt/mcore"
             and Path(os.environ["SWE_DEV"]) == data / "swe_dev_local"
@@ -121,6 +125,7 @@ def render(argv):
                     world=world,
                     settings=settings,
                     data=str(path),
+                    tokenizer=get("tokenizer-name-or-path"),
                     data_cache=get("data-cache-path"),
                     copy_data_to_cache=cfg.copy_data_to_cache,
                     seed=int(get("seed")),

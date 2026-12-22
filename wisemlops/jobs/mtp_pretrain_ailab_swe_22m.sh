@@ -50,6 +50,7 @@ swe_run \
     mount_dataset_ml_data="$WARMUP_MTP_DATASET_HOME/ml_data" \
     model_name=ailab_swe_r2 \
     tokenizer_tag=ailab_swe_r2 \
+    preloaded_tokenizer_dir="$SWE_TOKENIZER_DIR" \
     dataset_name="$dataset" \
     data_prefixes_and_weights="[$prefix]" \
     copy_data_to_cache=false \

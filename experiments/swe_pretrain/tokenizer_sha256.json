@@ -1,0 +1,11 @@
+{
+  "tokenizer.model": "a4085208697881cd1464a2f8125cac617cfcf743fc32db1c17f65ad1bc68e7cb",
+  "chat_template.jinja": "81cfd3cf0199736d55df82b882ac1e83bf2bcef2e51a0f6d1549377ce1303230",
+  "tokenizer_config.json": "4bfc154320175b2acaa1c971171eada8017c3e434507b1874fe20b36c39c563f",
+  "conjugates.npy": "69052f6fd6731025aa09be80f0c5e39c46d59d19642964de47f893d3c1a14141",
+  "config.json": "fb73efd53688532d3cee88dfe35d97c7302d58bb49b16b245b932e1a48dd5f22",
+  "generation_config.json": "713bb05900e826fb09b1a8b6541b0a62cd57076632211c5c211d93e442d6b1f5",
+  "configuration_ailab_slm.py": "3280d44ec3341b05d9c22067b0a2586c28d544d70807efc39b17051c150864f0",
+  "tokenization_ailab_slm.py": "3a4a6f7e469473fdbe448e16721f837ab82541c21a30fbfd25759040b05e3cf2",
+  "tokenization_ailab_slm_fast.py": "7ef3f6015dec2e61b4dc9d7e7c03da002dcdd63a76a522f7e70e3de978240b84"
+}

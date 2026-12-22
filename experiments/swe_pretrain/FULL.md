@@ -25,6 +25,14 @@ WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择
 
 平台已预热 `ml_data__ailab_swe_r2` 和 `ml_data__copytiktok_swe_r2`。这两个编号都训练 AILab。脚本 1 查验 `indexed.json`（SHA-256 前缀 `7a6f7ca2643e`）和 436 个训练与验证文件。脚本 2 查验 `ready.json`（`998d4f0b69d7`）和 216 个训练文件。预检核对清单、文件大小、原生索引哈希、词表、模板、参考代码和 Dev。不会逐节点重读整库计算载荷哈希。预热清单不可见时默认重试 60 秒，`SWE_MOUNT_WAIT_SECONDS=0` 可立即诊断。请核对 `SWE source` 的预热盘路径和清单。不会回退到普通盘的数据副本。
 
+### 词表预检和节点故障
+
+每个节点都要能读取普通盘的 `$MTP_DATASET_HOME/hf_model/ailab_swe_r2/`。预热盘的 `ready.json` 或 `indexed.json` 只证明数据清单可见。普通盘还承载跨节点同步标记和检查点，必须在所有节点挂载并可写。
+
+脚本 1、2 在启动训练前按 [SHA-256 清单](tokenizer_sha256.json) 校验 9 个文件，包括词表、模板、配置、共轭表与 HF 代码。清单读取和词表读取分别有 `SWE_MOUNT_WAIT_SECONDS` 秒的等待预算，默认各 60 秒。9 个词表文件共用一个预算。遇到文件暂不可见或挂载超时会重试，权限或哈希错误直接退出。失败时检查具体节点、`MTP_DATASET_HOME`、首个不可访问的目录和实际挂载列表。
+
+成功时每个节点打印 `SWE tokenizer node=… verified=9`。探针与正式训练共用该节点本次启动时校验过的词表副本，退出时清理。训练数据继续直接读取预热盘。单独预检用 `SWE_MODE=preflight`，从头训练脚本 2 用 `JOB_INDEX=2` 和 `SWE_MODE=full`。两种格式的检查点各自独立。
+
 ### 第 120 步旧作业恢复
 
 原 32 卡 Indexed 作业在第 120 步保存成功，旧脚本只保留了节点 0 的 `probe.log`。MindSpeed 的 `print_rank_last` 在全局 rank 31 输出逐步指标。旧日志无法计算该窗口的稳态吞吐。

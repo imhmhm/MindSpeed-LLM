@@ -2,7 +2,7 @@
 # Shared SWE scheduling. The numbered WiseMLOps jobs own the exact launch command.
 swe_prepare() {
     profile=$1
-    unset SWE_R3 SWE_TIE SWE_MTP SWE_PAIRED_PREFIX SWE_SR49_FIXED SWE_STAGE_CACHE
+    unset SWE_R3 SWE_TIE SWE_MTP SWE_PAIRED_PREFIX SWE_SR49_FIXED SWE_STAGE_CACHE SWE_D2_PATTERN
     export SWE_TOKENIZER=ailab SWE_REV=r2 SWE_MANIFEST=ready.json
     export SWE_LOSS=swarm SWE_ATTENTION=split TASK_QUEUE_ENABLE=2 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
@@ -31,6 +31,13 @@ swe_prepare() {
         args+=(--emit-prefix)
     fi
     echo "SWE node=$rank mode=$mode data_format=$SWE_DATA_FORMAT warmup=$SWE_DATA task=$SWE_ASSETS"
+    # Keep the same verified HF files for the probe and the full launch on this node.
+    local temp_root=/cache
+    if [[ "$mode" == preflight ]]; then temp_root=${TMPDIR:-/tmp}; fi
+    swe_tokenizer_tmp=$(mktemp -d "$temp_root/swe-tokenizer.XXXXXXXX")
+    trap 'rm -rf -- "$swe_tokenizer_tmp"' EXIT
+    export SWE_TOKENIZER_DIR="$swe_tokenizer_tmp/ailab_swe_r2"
+    args+=(--tokenizer-cache "$SWE_TOKENIZER_DIR")
     local plan tokens hash prefix_json run_id
     plan=$(python experiments/swe_pretrain/full_plan.py "$MTP_DATASET_HOME" "$world" "${args[@]}")
     read -r steps interval tokens hash prefix_json <<< "$plan"

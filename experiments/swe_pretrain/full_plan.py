@@ -65,36 +65,70 @@ def source_diagnostic(home, release):
     return detail
 
 
+def read_mounted(home, path, deadline, mount_name, hint):
+    """Retry temporary visibility errors only. A bad digest is never retried."""
+    node = os.environ.get("VC_TASK_INDEX", "0")
+    prefix = f"SWE source node={node} host={socket.gethostname()} {mount_name}={home}"
+    waiting = False
+    while True:
+        try:
+            return path.read_bytes()
+        except OSError as exc:
+            left = deadline - time.monotonic()
+            if left <= 0 or exc.errno not in (errno.ENOENT, errno.ESTALE, errno.EAGAIN, errno.ETIMEDOUT):
+                raise RuntimeError(
+                    f"{prefix} cannot read {path}: {exc}. {source_diagnostic(home, path)}. {hint}"
+                ) from exc
+            if not waiting:
+                print(f"{prefix} waiting up to {left:.1f}s for {path}: {exc}", file=sys.stderr, flush=True)
+                waiting = True
+            time.sleep(min(3, left))
+
+
 def read_release(home, release, wait_seconds, mount_name="MTP_DATASET_HOME"):
-    """Wait only for transient mount errors. Never use a local manifest as the authority."""
+    """Never use a local manifest as the authority."""
     check(wait_seconds >= 0, "SWE_MOUNT_WAIT_SECONDS must be nonnegative")
     node = os.environ.get("VC_TASK_INDEX", "0")
     prefix = f"SWE source node={node} host={socket.gethostname()} {mount_name}={home}"
     start = time.monotonic()
-    waiting = False
-    while True:
-        try:
-            data = release.read_bytes()
-            break
-        except OSError as exc:
-            left = wait_seconds - (time.monotonic() - start)
-            if left <= 0 or exc.errno not in (errno.ENOENT, errno.ESTALE, errno.EAGAIN, errno.ETIMEDOUT):
-                raise RuntimeError(
-                    f"{prefix} cannot read the training manifest: {exc}. "
-                    f"{source_diagnostic(home, release)}. Check the mount on every node. "
-                    f"Set {mount_name} to the mounted root containing ml_data."
-                ) from exc
-            if not waiting:
-                print(f"{prefix} waiting up to {wait_seconds}s for {release}: {exc}", file=sys.stderr, flush=True)
-                waiting = True
-            time.sleep(min(3, left))
+    data = read_mounted(home, release, start + wait_seconds, mount_name,
+                        f"Set {mount_name} to the mounted root containing ml_data on every node.")
     sha = hashlib.sha256(data).hexdigest()
     print(f"{prefix} manifest={release.name} sha256={sha} elapsed={time.monotonic()-start:.1f}s",
           file=sys.stderr, flush=True)
     return data, sha
 
 
-def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wait=0, warmup_home=None):
+def prepare_tokenizer(home, manifest, wait_seconds, destination=None):
+    """Pin the complete HF release, including the Python modules loaded by AutoTokenizer."""
+    source = home / "hf_model/ailab_swe_r2"
+    hashes = json.loads(Path(__file__).with_name("tokenizer_sha256.json").read_text())
+    check(hashes["tokenizer.model"] == manifest["tokenizer_sha256"], "Tokenizer mismatch")
+    check(hashes["chat_template.jinja"] == manifest["template_sha256"], "Template mismatch")
+    start = time.monotonic()
+    files = {}
+    for name, expected in hashes.items():
+        data = read_mounted(
+            home, source / name, start + wait_seconds, "MTP_DATASET_HOME",
+            "Check the writable PFS mount containing hf_model/ailab_swe_r2 and ckpt on this node. "
+            "The read-only WARMUP_MTP_DATASET_HOME supplies ml_data only.",
+        )
+        check(hashlib.sha256(data).hexdigest() == expected, f"Tokenizer checksum mismatch: {source / name}")
+        files[name] = data
+    if destination is not None:
+        # The caller owns a fresh, private directory. Never merge with an old HF cache.
+        destination.mkdir()
+        for name, data in files.items():
+            path = destination / name
+            path.write_bytes(data)
+            check(digest(path) == hashes[name], f"Cached tokenizer checksum mismatch: {path}")
+    print(f"SWE tokenizer node={os.environ.get('VC_TASK_INDEX', '0')} source={source} "
+          f"verified={len(files)} path={destination or source} elapsed={time.monotonic()-start:.1f}s",
+          file=sys.stderr, flush=True)
+
+
+def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wait=0, warmup_home=None,
+            tokenizer_cache=None):
     check(warmup_home is None or cache is None, "Warmup data must be read in place")
     tag = "ailab_swe_r2"
     data_home = warmup_home if warmup_home is not None else home
@@ -129,25 +163,7 @@ def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wai
         m["version"]["permutation"] == "b7cab861d476a95e69a8d5ff201e4bd446cbe21b2b570ac87cd04a4168fefcb2",
         "Bad session order",
     )
-    tok = home / "hf_model" / tag
-    check(
-        digest(tok / "tokenizer.model")
-        == m["tokenizer_sha256"]
-        == "a4085208697881cd1464a2f8125cac617cfcf743fc32db1c17f65ad1bc68e7cb",
-        "Tokenizer mismatch",
-    )
-    check(
-        digest(tok / "chat_template.jinja")
-        == m["template_sha256"]
-        == "81cfd3cf0199736d55df82b882ac1e83bf2bcef2e51a0f6d1549377ce1303230",
-        "Template mismatch",
-    )
-    check(
-        digest(tok / "tokenizer_config.json")
-        == "4bfc154320175b2acaa1c971171eada8017c3e434507b1874fe20b36c39c563f",
-        "HF special-token policy mismatch",
-    )
-    check(digest(tok / "conjugates.npy") == CONJUGATES, "Wrong conjugates")
+    prepare_tokenizer(home, m, mount_wait, tokenizer_cache)
     reference = json.loads(Path(__file__).with_name("reference_sha256.json").read_text())
     for name, expected in reference.items():
         check(digest(source / "swe_reference" / name) == expected, "Wrong reference file " + name)
@@ -235,7 +251,6 @@ def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wai
 
 
 INDEXED_SHA256 = "7a6f7ca2643edab65b9bf2590301e2ac61336cb8617be56fc96f338a11d93e35"
-CONJUGATES = "69052f6fd6731025aa09be80f0c5e39c46d59d19642964de47f893d3c1a14141"
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("home", type=Path)
@@ -246,8 +261,10 @@ if __name__ == "__main__":
     p.add_argument("--indexed", action="store_true")
     p.add_argument("--emit-prefix", action="store_true")
     p.add_argument("--mount-wait", type=int, default=0)
+    p.add_argument("--tokenizer-cache", type=Path)
     a = p.parse_args()
-    plan = prepare(a.home, a.world, a.stage, a.indexed, a.emit_prefix, a.mount_wait, a.warmup_home)
+    plan = prepare(a.home, a.world, a.stage, a.indexed, a.emit_prefix, a.mount_wait, a.warmup_home,
+                   a.tokenizer_cache)
     print(json.dumps(plan), file=sys.stderr, flush=True)
     fields = [plan["steps"], plan["save_interval"], plan["actual_tokens"], plan["manifest_sha256"][:12]]
     if a.emit_prefix:

@@ -21,7 +21,7 @@ STRUCTURAL_KEYS = {
     "train_dataset_name", "train_data_prefixes_and_weights",
     "valid_dataset_name", "valid_data_prefixes_and_weights",
     "test_dataset_name", "test_data_prefixes_and_weights",
-    "tokenizer_tag",
+    "tokenizer_tag", "preloaded_tokenizer_dir",
     "huashan_obs_mtp_task", "huashan_obs_ml_data",
     "mount_dataset_mtp_task", "mount_dataset_ml_data",
     "enable_tensorboard", "enable_swanlab",
@@ -71,6 +71,18 @@ def validate(cfg):
         missing.append("data-path (or train/valid/test-data-path)")
     if missing:
         raise ValueError(f"launch.py: missing required args after pre-tasks: {missing}")
+
+
+def prepare_tokenizer(cfg, task_root):
+    """Use an explicitly preloaded node-local tokenizer, or the usual WiseMLOps copy."""
+    local = cfg.get("preloaded_tokenizer_dir")
+    if local:
+        if not os.path.isabs(local) or not os.path.isdir(local):
+            raise ValueError(f"Invalid preloaded_tokenizer_dir: {local}")
+    else:
+        local = f"/cache/inputs/hf_model/{cfg.model_name}"
+        mox.file.copy_parallel(f"{task_root}/hf_model/{cfg.model_name}", local)
+    cfg["tokenizer-name-or-path"] = local
 
 
 def pre_tasks(cfg, rest=None):
@@ -229,10 +241,7 @@ def pre_tasks(cfg, rest=None):
             else:
                 print(f"**** rotary-base: {cfg.get('rotary-base')} (from shell)", flush=True)
 
-        ## copy hf_model tokenizer to cache
-        tokenizer_cache_dir = f"/cache/inputs/hf_model/{model_name}"
-        mox.file.copy_parallel(f"{mtp_task_dir_root}/hf_model/{model_name}", tokenizer_cache_dir)
-        cfg["tokenizer-name-or-path"] = tokenizer_cache_dir
+        prepare_tokenizer(cfg, mtp_task_dir_root)
 
     ## job timestamp / name / dirs
     timestamp_all = mox.file.glob(f"{flag_path}/[0-9][0-9][0-9]/*")

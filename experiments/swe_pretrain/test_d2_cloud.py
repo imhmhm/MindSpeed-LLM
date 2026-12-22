@@ -1,5 +1,8 @@
 """CPU regression checks for multi-host SWE probes. No checkpoint or cluster needed."""
 
+import errno
+import hashlib
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,6 +10,51 @@ import unittest
 from unittest.mock import patch
 
 from d2_cloud import probe_logs, probe_stats
+from full_plan import prepare_tokenizer
+
+
+class TokenizerMountTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.source = self.home / "hf_model/ailab_swe_r2"
+        self.source.mkdir(parents=True)
+        self.dest = self.home / "verified"
+        self.files = {"tokenizer.model": b"sentencepiece", "chat_template.jinja": b"template",
+                      "tokenizer_config.json": b"{}"}
+        hashes = {k: hashlib.sha256(v).hexdigest() for k, v in self.files.items()}
+        self.meta = dict(tokenizer_sha256=hashes["tokenizer.model"], template_sha256=hashes["chat_template.jinja"])
+        self.enterContext(patch.object(Path, "read_text", return_value=json.dumps(hashes)))
+        for name, data in self.files.items():
+            (self.source / name).write_bytes(data)
+
+    def test_delayed_mount_and_independent_local_snapshot(self):
+        model = self.source / "tokenizer.model"
+        model.unlink()
+        with patch("full_plan.time.sleep", side_effect=lambda _: model.write_bytes(self.files[model.name])) as wait:
+            prepare_tokenizer(self.home, self.meta, 60, self.dest)
+        wait.assert_called_once()
+        model.unlink()
+        self.assertEqual({p.name: p.read_bytes() for p in self.dest.iterdir()}, self.files)
+
+    @patch.dict(os.environ, VC_TASK_INDEX="0")
+    def test_missing_file_reports_the_task_mount(self):
+        (self.source / "tokenizer.model").unlink()
+        with self.assertRaisesRegex(RuntimeError, "node=0 .*MTP_DATASET_HOME=.*hf_model/ailab_swe_r2/tokenizer.model"):
+            prepare_tokenizer(self.home, self.meta, 0, self.dest)
+        self.assertFalse(self.dest.exists())
+
+    @patch("full_plan.time.sleep")
+    def test_permission_and_checksum_errors_fail_immediately(self, wait):
+        with patch.object(Path, "read_bytes", side_effect=PermissionError(errno.EACCES, "Denied")):
+            with self.assertRaisesRegex(RuntimeError, "Denied"):
+                prepare_tokenizer(self.home, self.meta, 60, self.dest)
+        (self.source / "tokenizer_config.json").write_bytes(b"wrong policy")
+        with self.assertRaisesRegex(ValueError, "checksum mismatch: .*tokenizer_config.json"):
+            prepare_tokenizer(self.home, self.meta, 60, self.dest)
+        wait.assert_not_called()
+        self.assertFalse(self.dest.exists())
 
 
 def metrics(first):
