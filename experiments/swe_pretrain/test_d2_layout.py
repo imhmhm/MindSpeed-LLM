@@ -7,12 +7,13 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
-from d2_layout import CFCS, CSCF, DEFAULT, init_order, model_code
+from d2_layout import CFCS, CSCF, DEFAULT, LFM12, init_order, init_source, model_code
 
 
 class LayoutTest(unittest.TestCase):
     def test_global_layers(self):
         for pattern, code, full, window in [
+            (LFM12, "D2-LFM3-12", [3, 7, 11], [5, 9]),
             (DEFAULT, "D2-CCFS-CFCSx2", [3, 6, 10], [4, 8, 12]),
             (CFCS, "D2-CFCSx3", [2, 6, 10], [4, 8, 12]),
             (CSCF, "D2-CSCFx3", [4, 8, 12], [2, 6, 10]),
@@ -20,13 +21,39 @@ class LayoutTest(unittest.TestCase):
             self.assertEqual(model_code("d2", pattern), code)
             order = init_order(pattern)
             self.assertEqual(sorted(order), list(range(12)))
-            self.assertEqual("".join(DEFAULT[i] for i in order), pattern)
+            self.assertEqual("".join(init_source(pattern)[i] for i in order), pattern)
             self.assertEqual([i for i, k in enumerate(pattern, 1) if k == "f"], full)
             self.assertEqual([i for i, k in enumerate(pattern, 1) if k == "s"], window)
         self.assertEqual(init_order(DEFAULT), list(range(12)))
         self.assertEqual(init_order(CFCS), [0, 2, 1, *range(3, 12)])
         with self.assertRaises(ValueError):
             init_order("cfcs")
+
+    def test_initial_weights_by_layer_kind(self):
+        from unittest.mock import patch
+        import torch
+        from models import Hybrid, initialize
+
+        def make(pattern):
+            with patch.dict(os.environ, SWE_D2_PATTERN=pattern), torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(3668)
+                net = Hybrid()
+                initialize(net, 3668)
+                return net
+
+        reference = make(DEFAULT)
+        for pattern in (CSCF, CFCS, LFM12):
+            model = make(pattern)
+            self.assertEqual("".join(layer.kind for layer in model.layers), pattern)
+            for idx, original in enumerate(model.init_order):
+                if pattern == LFM12 and original == 11:
+                    continue
+                actual = model.layers[idx].state_dict()
+                for key, tensor in reference.layers[original].state_dict().items():
+                    self.assertTrue(torch.equal(tensor, actual[key]), (pattern, idx, key))
+            delta = sum(p.numel() for p in model.layers.parameters()) - sum(
+                p.numel() for p in reference.layers.parameters())
+            self.assertEqual(delta, 395648 if pattern == LFM12 else 0)
 
     def test_full_job_and_legacy_packed(self):
         # Exercise both phases and the score command without training or touching a real mount.
@@ -57,11 +84,11 @@ echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$*" >> "$TRAC
             env = dict(os.environ, PATH=tmp+":"+os.environ["PATH"], TMPDIR=tmp, MTP_SOURCE=str(src),
                        MTP_CODE_DIR=str(root / "run"), MTP_DATASET_HOME=tmp, SWE_SEED="3668",
                        WARMUP_MTP_DATASET_HOME=tmp, MA_NUM_HOSTS="4", MA_NUM_GPUS="8", VC_TASK_INDEX="0",
-                       MA_TASK_NAME="test", MA_VJ_NAME="test", SWE_D2_PATTERN=CSCF, SWE_EVAL="1",
+                       MA_TASK_NAME="test", MA_VJ_NAME="test", SWE_D2_PATTERN=CFCS, SWE_EVAL="1",
                        SWE_MODE="full", SWE_DATA_FORMAT="packed", SWE_RUN_ID="", TRACE=str(root / "trace"))
             paths = set()
             for index, pattern, opt, reader in [
-                ("1", "", "adam", "indexed"), ("2", CFCS, "muon-legacy", "packed"), ("old", "", "adam", "packed")
+                ("1", "", "adam", "indexed"), ("2", CSCF, "muon-legacy", "packed"), ("old", "", "adam", "packed")
             ]:
                 file = "mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh" if index == "old" else "job_launcher_swe.sh"
                 Path(env["TRACE"]).write_text("")
@@ -75,10 +102,10 @@ echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$*" >> "$TRAC
                 paths.add(path)
                 for phase in (first, final):
                     self.assertIn(f"optimizer={opt} ", phase)
-                    self.assertIn("lr=0.0012 min-lr=0.00012", phase)
+                    self.assertIn("lr=0.0018 min-lr=0.00018" if pattern else "lr=0.0012 min-lr=0.00012", phase)
                     if pattern:
                         self.assertIn("muon-legacy-ns-steps=5", phase)
-                        self.assertIn("cfcsx3_tied_nomtp_muon12", path)
+                        self.assertIn("cscfx3_tied_nomtp_muon18", path)
                 self.assertIn("exit-interval=120", first)
                 self.assertIn("collect 120 32 74767 3668", collect)
                 self.assertNotIn("exit-interval", final)

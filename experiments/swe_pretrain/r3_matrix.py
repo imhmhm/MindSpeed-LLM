@@ -288,6 +288,9 @@ def launch(opts, plan):
         from r3_order import run as run_order
 
         run_order(root, dest, plan["jobs"], active, execute, status, idle)
+        from r3_lr_extension import run_priority
+
+        run_priority(dest, plan["jobs"], active, execute, status, gate, idle, now)
         execute(active)
         analyze(dest, active, "2b", arms=("d2",))
         status("d2_cosine_complete", paused="inkling", next="d2_fixed_wsd")

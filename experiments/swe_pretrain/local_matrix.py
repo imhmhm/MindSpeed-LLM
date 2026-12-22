@@ -115,7 +115,7 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
                         "lr-warmup-iters=30", f"lr-wsd-decay-iters={round(0.78 * steps)}"])
             plan["source_hashes"]["sr49_schedule.py"] = digest(HERE/"sr49_schedule.py")
         if trial["optimizer"] == "muon-legacy":
-            cmd.extend(["muon-legacy-matched-adamw-rms=0.2", "muon-legacy-momentum=0.95",
+            cmd.extend([f"muon-legacy-matched-adamw-rms={trial.get('muon_rms', 0.2)}", "muon-legacy-momentum=0.95",
                         "muon-legacy-ns-steps=5"])
         if arm == "inkling" and tier == "2b":
             cmd[cmd.index("save-interval=1500")] = "save-interval=500"

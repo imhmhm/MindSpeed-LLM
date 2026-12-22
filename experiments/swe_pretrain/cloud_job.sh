@@ -32,9 +32,9 @@ swe_prepare() {
         export SWE_R3=1 SWE_TIE=1 SWE_MTP=0
         case "${2:-adam}" in
             adam) ;;
-            cfcs_muon)
-                export SWE_D2_PATTERN=cfcscfcscfcs
-                recipe=d2_cfcsx3_tied_nomtp_muon12
+            cscf_muon)
+                export SWE_D2_PATTERN=cscfcscfcscf
+                recipe=d2_cscfx3_tied_nomtp_muon18
                 ;;
             *) exit 2 ;;
         esac

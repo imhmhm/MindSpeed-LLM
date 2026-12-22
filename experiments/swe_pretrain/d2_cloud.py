@@ -10,7 +10,7 @@ import sys
 import time
 from types import SimpleNamespace
 
-from d2_layout import CFCS, DEFAULT, model_code
+from d2_layout import CSCF, DEFAULT, model_code
 from full_plan import check
 
 TOKENS = 78_398_042_433
@@ -20,8 +20,12 @@ LENGTH = 32768
 
 def cloud_recipe():
     pattern = os.environ.get("SWE_D2_PATTERN", DEFAULT)
-    check(pattern in (DEFAULT, CFCS), "Unrecognized cloud D2 layout")
-    return pattern, "muon-legacy" if pattern == CFCS else "adam"
+    check(pattern in (DEFAULT, CSCF), "Unrecognized cloud D2 layout")
+    return pattern, "muon-legacy" if pattern == CSCF else "adam"
+
+
+def lr_bounds(optimizer):
+    return (0.0018, 0.00018) if optimizer == "muon-legacy" else (0.0012, 0.00012)
 
 
 def prefix():
@@ -45,7 +49,7 @@ def render(argv):
     pattern, optimizer = cloud_recipe()
     if optimizer == "muon-legacy":
         check(os.environ["SWE_DATA_FORMAT"] == "packed"
-              and "_d2_cfcsx3_tied_nomtp_muon12_" in Path(os.environ["SWE_SAVE"]).name,
+              and "_d2_cscfx3_tied_nomtp_muon18_" in Path(os.environ["SWE_SAVE"]).name,
               "Wrong Job 2 reader or checkpoint namespace")
     probe_end = int(os.environ.get("SWE_PROBE_END", "120"))
     for probe in (True, False):
@@ -103,8 +107,8 @@ def render(argv):
             "hidden-size": 512,
             "num-layers": 12,
             "save-interval": probe_end if probe else math.ceil(2e9 / (world * LENGTH)),
-            "lr": 0.0012,
-            "min-lr": 0.00012,
+            "lr": lr_bounds(optimizer)[0],
+            "min-lr": lr_bounds(optimizer)[1],
             "lr-warmup-fraction": 0.02,
             "clip-grad": 1.0,
             "weight-decay": 0.1,
@@ -267,8 +271,7 @@ def validate_state(obj, recipe, step, world, horizon, seed):
         == 1
         and a.bf16
         and a.optimizer == optimizer
-        and a.lr == 0.0012
-        and a.min_lr == 0.00012
+        and (a.lr, a.min_lr) == lr_bounds(optimizer)
         and a.lr_decay_style == "cosine"
         and a.lr_warmup_fraction == 0.02
         and a.weight_decay == 0.1

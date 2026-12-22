@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from d2_layout import DEFAULT, init_order, model_code
+from d2_layout import DEFAULT, init_order, init_source, model_code
 
 COPY = os.environ.get("SWE_TOKENIZER", "ailab") == "copy"
 VOCAB, BOS, EOS, EOT = (32768, 32754, 32755, 32758) if COPY else (64509, 1, 2, 340)
@@ -217,7 +217,7 @@ class Hybrid(nn.Module):
         self.pattern = os.environ.get("SWE_D2_PATTERN", DEFAULT)
         self.model_code = model_code("d2", self.pattern)
         self.init_order = init_order(self.pattern)
-        layers = [HybridBlock(k) for k in DEFAULT]
+        layers = [HybridBlock(k) for k in init_source(self.pattern)]
         self.layers = nn.ModuleList(layers[i] for i in self.init_order)
         self.norm = nn.Parameter(torch.ones(512))
         self.lm_head = nn.Linear(512, VOCAB, bias=False)
@@ -286,7 +286,8 @@ def initialize(model, seed):
     if isinstance(model, Hybrid):
         init(model.embed.weight, 0.02)
         init(model.lm_head.weight, 512**-0.5, torch.Generator().manual_seed(seed + 10007))
-        for idx in model.init_order:
+        # init_order maps runtime indices to the original draws. Iterate its inverse.
+        for idx in sorted(range(len(model.layers)), key=model.init_order.__getitem__):
             layer = model.layers[idx]
             for m in layer.modules():
                 if isinstance(m, nn.Linear):

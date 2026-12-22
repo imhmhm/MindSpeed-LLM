@@ -4,13 +4,15 @@ This experiment compares the published single-pass Inkling 2 Mini backbone with 
 
 ## Full-data R3 jobs
 
-Use `wisemlops/jobs/job_launcher_swe.sh` with `JOB_INDEX=1` for D2-CCFS-CFCSx2 (AdamW, IndexedDataset) or `JOB_INDEX=2` for D2-CFCSx3 (Muon + AdamW, Packed). Both use one shared vocabulary matrix, no MTP, and a 0.0012 cosine peak. D2-CSCFx3 denotes the distinct cycle with global attention in layers 4, 8 and 12. See [the launch guide](FULL.md) for storage and resume settings.
+Use `wisemlops/jobs/job_launcher_swe.sh` with `JOB_INDEX=1` for D2-CCFS-CFCSx2 (AdamW, IndexedDataset) or `JOB_INDEX=2` for D2-CSCFx3 (Muon + AdamW, Packed). Both share their vocabulary matrix and disable MTP. The cosine peaks are 0.0012 and 0.0018 respectively. Job 2 has global attention in layers 4, 8 and 12 and a separate checkpoint directory. Its peak is a candidate pending validation. See [the launch guide](FULL.md) for storage and resume settings.
 
 ## Local R3 queue
 
 Run `python experiments/swe_pretrain/r3_matrix.py "$ROOT"` from the framework checkout to resume a stopped local queue. The scheduler reads `$ROOT/results/swe_pretrain/r3/active_scope.json` at startup. For a d2-only 2B pass after the full 0.4B matrix, the file contains `{"tier":"2b","active":["d2"],"paused":["inkling"]}`. Keep the original shortlist and checkpoint directories intact. The filtered queue reuses completed scores, writes `analysis_2b_d2.json`, then schedules one fixed-step AILab WSD comparison and stops. The two-backbone schedule remains available when no scope file exists.
 
-The optional `python experiments/swe_pretrain/r3_lr_extension.py "$ROOT"` previews the extra AILab 0.4B trials. Adding `--after-d2` waits for the D2 scheduler lock and a successful end to the original 2B and WSD jobs. The higher 0.0018 peak and the new tied CFCS pair are recorded independently in `r3/lr_extension`.
+The optional `python experiments/swe_pretrain/r3_lr_extension.py "$ROOT"` previews the extra AILab 0.4B trials. Use `--prioritize` once while a D2 2B job is active to prepare the independent `r3/lr_extension` queue. The serial D2 scheduler reads the request on its next startup or verified handoff, completes the active job and its evaluation, runs the extra trials and resumes its original shortlist. Keep only one scheduler running. Each new layout must pass CPU/NPU parity, then each trial must pass its 120-step checkpoint check. Evaluate on the AILab training template.
+
+The [LFM3-1.7B-Base layer list](https://huggingface.co/LiquidAI/LFM3-1.7B-Base/blob/main/config.json) is CCF + (CSCF)×5 + C. D2-CSCFx3 repeats the interior cycle. D2-LFM3-12 keeps the ends with two interior cycles and changes the convolution count. Compare D2-CFCSx3 at fixed counts to isolate the position of global attention.
 
 ## Current 21-source release
 

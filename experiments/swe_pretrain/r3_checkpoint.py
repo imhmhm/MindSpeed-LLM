@@ -3,6 +3,7 @@
 import json
 import sys
 from full_plan import check
+from d2_layout import LFM12
 from local_wave import FRAMEWORK, get_checkpoint
 
 
@@ -74,11 +75,20 @@ def verify_probe(save, folder, trial, audit):
     if trial["tied"] and not trial["mtp"]:
         # The untied no-MTP audit has one extra vocabulary matrix in the AdamW group.
         expected["adamw"] -= state["backbone.lm_head.weight"].numel()
+    if trial.get("pattern") == LFM12:
+        # One S -> C. The mix output grows from 768 to 1536. Replace K/V taps and Q/K norms.
+        expected["muon"] += 512 * (1536 - 768)
+        expected["adamw"] += 7 * 512 - 2 * (4 * 128 + 64)
+    if args.optimizer == "muon-legacy":
+        check(setting["muon_rms"] == args.muon_legacy_matched_adamw_rms == trial.get("muon_rms", 0.2),
+              "Wrong Muon step scale")
     opt = obj["optimizer"]["optimizer"]
     counts = dict(muon=0, adamw=0)
     seen = set()
     for group in opt["param_groups"]:
         is_matrix = group.get("use_muon", False)
+        if is_matrix:
+            check(group["matched_adamw_rms"] == setting["muon_rms"], "Wrong saved projection scale")
         key = "muon" if is_matrix else "adamw"
         moment = (
             "muon_buffer"
