@@ -7,11 +7,11 @@ WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择
 | 环境变量 | 12 层模型代号 | 全局层 | 优化器 | 读取格式 | 实验脚本 |
 |---|---|---|---|---|---|
 | `JOB_INDEX=1` | `D2-CCFS-CFCSx2` | 3、6、10 | AdamW | IndexedDataset | `debug-mtp_swe-1.sh` |
-| `JOB_INDEX=2` | `D2-CSCFx3` | 4、8、12 | Muon + AdamW | Packed | `debug-mtp_swe-2.sh` |
+| `JOB_INDEX=2` | `D2-CSCFx3` | 4、8、12 | Muon + AdamW | IndexedDataset | `debug-mtp_swe-2.sh` |
 
 C 代表短卷积，F 代表全局注意力，S 代表 256 窗口注意力。Job 2 取 [LFM3 官方配置](https://huggingface.co/LiquidAI/LFM3-1.7B-Base/blob/main/config.json) 的中段 CSCF，重复三次。历史 `D2-CFCSx3` 的全局层在 2、6、10。内部 `d2` 仍为模型家族标识。历史检查点缺少 `model_code` 时按 `ablation.pattern` 识别，缺少层序字段时按 `D2-CCFS-CFCSx2` 识别。
 
-编号同时决定层序、优化器、峰值学习率和读取格式。Job 2 在保持词表、数据顺序、首尾共享、无 MTP 和余弦日程形状的前提下，检验新组合的整体收益。两个长文件名仍指向原 AdamW 配方，旧 Packed 任务从 `mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh` 恢复。新 Job 2 使用统一编号入口和独立检查点目录。
+两个编号使用同一份 IndexedDataset、相同的路径和训练入口。编号决定层序、优化器、峰值学习率和检查点目录。Job 2 在保持词表、数据顺序、首尾共享、无 MTP 和余弦日程形状的前提下，检验新组合的整体收益。两个长文件名仍指向原 AdamW 配方，旧 Packed 任务从 `mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh` 恢复。新 Job 2 使用统一编号入口和独立检查点目录。
 
 ### 挂载和数据路径
 
@@ -25,7 +25,7 @@ C 代表短卷积，F 代表全局注意力，S 代表 256 窗口注意力。Job
 | `mount_dataset_ml_data` | `$WARMUP_MTP_DATASET_HOME/ml_data`，读取发布清单、训练和验证分片、两套 Dev 和参考代码 |
 | `data-cache-path` | `$MTP_DATASET_HOME/megatron_data_cache`，传给 Megatron 和双字段 GPTDataset。SWE 的有序采样计划在内存中构建 |
 
-平台已预热 `ml_data__ailab_swe_r2` 和 `ml_data__copytiktok_swe_r2`。这两个编号都训练 AILab。脚本 1 查验 `indexed.json`（SHA-256 前缀 `7a6f7ca2643e`）和 436 个训练与验证文件。脚本 2 查验 `ready.json`（`998d4f0b69d7`）和 216 个训练文件。预检核对清单、文件大小、原生索引哈希、词表、模板、参考代码和 Dev。不会逐节点重读整库计算载荷哈希。预热清单不可见时默认重试 60 秒，`SWE_MOUNT_WAIT_SECONDS=0` 可立即诊断。请核对 `SWE source` 的预热盘路径和清单。不会回退到普通盘的数据副本。
+平台已预热 `ml_data__ailab_swe_r2` 和 `ml_data__copytiktok_swe_r2`。这两个编号都训练 AILab。两个编号均查验 `indexed.json`（SHA-256 前缀 `7a6f7ca2643e`）和 436 个训练与验证文件。训练前缀为 `swe_pretrain_21mix_indexed/part-000_text_document`。预检核对清单、文件大小、原生索引哈希、词表、模板、参考代码和 Dev。不会逐节点重读整库计算载荷哈希。预热清单不可见时默认重试 60 秒，`SWE_MOUNT_WAIT_SECONDS=0` 可立即诊断。请核对 `SWE source` 的预热盘路径和清单。不会回退到普通盘的数据副本。
 
 ### Turbo 任务目录与检查点
 
@@ -69,10 +69,10 @@ SWE_MODE=full
 | 模型 | D2 系列，12 层，宽度 512，FFN 680，64,509 行 AILab 词表。主干 22,798,592，单份词表 33,028,608，总计 55,827,200 个参数 |
 | 共享与损失 | 一个 lm_head 权重兼作输入，输入乘 0.45254834。关闭 +2、+3 MTP，保留角色权重、共轭 CE、dropout 和跨会话掩码 |
 | 优化器 | Job 1 全部使用 AdamW。Job 2 的 48 个块内投影使用 Megatron muon-legacy，动量 0.95、Nesterov、5 次 Newton–Schulz、匹配系数 0.2。共享词表、短卷积核和归一化等使用 AdamW，β=(0.9, 0.95)，WD 0.1，梯度裁剪 1.0，BF16，种子 3668 |
-| 学习率 | Job 1 从峰值 0.0012 降到 0.00012，Job 2 从峰值 0.0018 降到 0.00018。均为 cosine，前 2% 预热 |
+| 学习率 | Job 1 从峰值 0.0012 降到 0.00012，Job 2 从峰值 0.005 降到 0.0005。均为 cosine，前 2% 预热 |
 | 数据 | AILab SWE R2 全量，21 路、1,756,559 条会话、78,398,042,433 个 token，从预热盘只读映射 |
 | 32 卡 | 每卡一条 32,768 token 序列，DP32，GBS32，TP=PP=CP=1，每次更新 1,048,576 个位置，一遍 74,767 步 |
-| 检查点 | 120 步探针、每 1,908 步及终点。在挂载根下 `ckpt/mcore/` 写入。Indexed 使用 `swe22_r3_indexed_d2_tied_nomtp_adam12_998d4f0b69d7_dp32_s3668`，新 Job 2 使用 `swe22_r3_d2_cscfx3_tied_nomtp_muon18_998d4f0b69d7_dp32_s3668` |
+| 检查点 | 120 步探针、每 1,908 步及终点。在挂载根下 `ckpt/mcore/` 写入。Job 1 使用 `swe22_r3_indexed_d2_tied_nomtp_adam12_998d4f0b69d7_dp32_s3668`，新 Job 2 使用 `swe22_r3_indexed_d2_cscfx3_tied_nomtp_muon50_998d4f0b69d7_dp32_s3668` |
 
 **操作与验收**
 
@@ -81,7 +81,7 @@ SWE_MODE=full
 3. 中断后用同一入口、拓扑、种子及运行标识恢复。已有完整终点时跳过训练。复跑独立实验时，`SWE_RUN_ID` 作为本入口目录后缀，不要同时写同一目录。训练完成后仅在首节点 8 卡评测 AILab 训练模板的 495 条会话，写入 `score_local/summary.json`。历史跨模板分数只留档。
 4. 32 卡纯训练小时约为 74,767 × 32,768 ÷ 每卡吞吐 ÷ 3,600。Job 1 探针为 44,880 tokens/s/NPU，约 15.16 小时。按本机 2B 两种优化器吞吐比估算，Job 2 约 41,600 tokens/s/NPU，对应 16.36 小时、523 卡时。以实际探针修订，写盘、评分及排队另计。
 
-**Job 2 选点**　原层序的 AILab 2B 等会话实验中，种子 3668 的 Muon 在 6e-4、1.2e-3 分别得到 0.249467、0.243848，同峰值 1.2e-3 的 AdamW 为 0.267704。该组使用独立输出头和 MTP。关闭 MTP、独立头的 0.4B 配对中，Muon 1.2e-3 的 D2-CFCSx3 为 0.511996，D2-CCFS-CFCSx2 为 0.593036。这些分数只对应历史结构。Job 2 候选从已测上界提高 50% 到 1.8e-3，等待本机共享、无 MTP 的 CSCF 对照和 DP32 实测。训练恢复须使用各自的代码版本和目录。
+**Job 2 选点**　原层序的 AILab 2B 等会话实验中，种子 3668 的 Muon 在 6e-4、1.2e-3 分别得到 0.249467、0.243848，同峰值 1.2e-3 的 AdamW 为 0.267704。该组使用独立输出头和 MTP。关闭 MTP、独立头的 0.4B 配对中，Muon 1.2e-3 的 D2-CFCSx3 为 0.511996，D2-CCFS-CFCSx2 为 0.593036。这些分数只对应历史结构。Job 2 按实验设定直接测试 5e-3 峰值，覆盖 Muon 和 AdamW 两组，含共享词表。DP32 下 2% 预热约 1,495 步，120 步探针仅覆盖预热初期。达到峰值前后还要检查 loss、梯度范数和跳步。训练恢复须使用各自的代码版本和目录。
 
 **Job 1 选点**　0.4B 等会话初选中，AILab d2 的 3e-4、6e-4、1.2e-3 同模板 BPB 为 0.943512、0.870076、0.849296。3e-4 时单独共享为 0.917280，单独去 MTP 为 0.935491，吞吐分别为 50,931、52,455 tokens/s/NPU。任务 1 共享且无 MTP，全量 32 卡同模板 BPB 为 0.169080。单独的 LR 扫描使用独立输出头和 MTP，尚无法判断联合配置的最优点。GBS 从 8 增至 32，会改变更新次数。此次为独立的全量验证，沿用原来的 0.4B、2B 队列。
 

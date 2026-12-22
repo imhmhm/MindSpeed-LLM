@@ -4,7 +4,7 @@ This experiment compares the published single-pass Inkling 2 Mini backbone with 
 
 ## Full-data R3 jobs
 
-Use `wisemlops/jobs/job_launcher_swe.sh` with `JOB_INDEX=1` for D2-CCFS-CFCSx2 (AdamW, IndexedDataset) or `JOB_INDEX=2` for D2-CSCFx3 (Muon + AdamW, Packed). Both share their vocabulary matrix and disable MTP. The cosine peaks are 0.0012 and 0.0018 respectively. Job 2 has global attention in layers 4, 8 and 12 and a separate checkpoint directory. Its peak is a candidate pending validation. See [the launch guide](FULL.md) for storage and resume settings.
+Use `wisemlops/jobs/job_launcher_swe.sh` with `JOB_INDEX=1` for D2-CCFS-CFCSx2 (AdamW, IndexedDataset) or `JOB_INDEX=2` for D2-CSCFx3 (Muon + AdamW, IndexedDataset). Both share their vocabulary matrix and disable MTP. The cosine peaks are 0.0012 and 0.005 respectively. Job 2 has global attention in layers 4, 8 and 12 and a separate checkpoint directory. Its 0.005 peak applies to both the Muon projections and the AdamW groups, including the shared vocabulary. Both numbered jobs read the same indexed release directly from the warmup mount. See [the launch guide](FULL.md) for storage and resume settings.
 
 ## Local R3 queue
 

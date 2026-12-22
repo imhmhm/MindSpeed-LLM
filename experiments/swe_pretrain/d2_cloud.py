@@ -25,7 +25,7 @@ def cloud_recipe():
 
 
 def lr_bounds(optimizer):
-    return (0.0018, 0.00018) if optimizer == "muon-legacy" else (0.0012, 0.00012)
+    return (0.005, 0.0005) if optimizer == "muon-legacy" else (0.0012, 0.00012)
 
 
 def prefix():
@@ -48,8 +48,8 @@ def render(argv):
     limit = prefix()
     pattern, optimizer = cloud_recipe()
     if optimizer == "muon-legacy":
-        check(os.environ["SWE_DATA_FORMAT"] == "packed"
-              and "_d2_cscfx3_tied_nomtp_muon18_" in Path(os.environ["SWE_SAVE"]).name,
+        check(os.environ["SWE_DATA_FORMAT"] == "indexed"
+              and Path(os.environ["SWE_SAVE"]).name.startswith("swe22_r3_indexed_d2_cscfx3_tied_nomtp_muon50_"),
               "Wrong Job 2 reader or checkpoint namespace")
     probe_end = int(os.environ.get("SWE_PROBE_END", "120"))
     for probe in (True, False):
@@ -87,7 +87,11 @@ def render(argv):
             and path.parent == data / ("swe_pretrain_21mix_indexed" if indexed else "swe_pretrain_21mix"),
             "Wrong warmup, cache, checkpoint or logging configuration",
         )
-        check((Path(str(path) + ".bin") if indexed else path).is_file(), "Incorrect training path")
+        if indexed:
+            check(path.name == "part-000_text_document" and path.with_suffix(".bin").is_file()
+                  and path.with_suffix(".idx").is_file(), "Incorrect IndexedDataset prefix or missing bin/idx")
+        else:
+            check(path.name == "part-000.ids.u16" and path.is_file(), "Incorrect Packed training path")
         check(
             cfg.entry == "experiments/swe_pretrain/train.py"
             and cfg.model_name == cfg.tokenizer_tag == "ailab_swe_r2"
@@ -271,7 +275,7 @@ def validate_state(obj, recipe, step, world, horizon, seed):
         == 1
         and a.bf16
         and a.optimizer == optimizer
-        and (a.lr, a.min_lr) == lr_bounds(optimizer)
+        and (a.lr, a.min_lr) == (recipe["lr"], recipe["min_lr"]) == lr_bounds(optimizer)
         and a.lr_decay_style == "cosine"
         and a.lr_warmup_fraction == 0.02
         and a.weight_decay == 0.1

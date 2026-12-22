@@ -87,8 +87,9 @@ echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$*" >> "$TRAC
                        MA_TASK_NAME="test", MA_VJ_NAME="test", SWE_D2_PATTERN=CFCS, SWE_EVAL="1",
                        SWE_MODE="full", SWE_DATA_FORMAT="packed", SWE_RUN_ID="", TRACE=str(root / "trace"))
             paths = set()
+            job1_flags = {}
             for index, pattern, opt, reader in [
-                ("1", "", "adam", "indexed"), ("2", CSCF, "muon-legacy", "packed"), ("old", "", "adam", "packed")
+                ("1", "", "adam", "indexed"), ("2", CSCF, "muon-legacy", "indexed"), ("old", "", "adam", "packed")
             ]:
                 file = "mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh" if index == "old" else "job_launcher_swe.sh"
                 Path(env["TRACE"]).write_text("")
@@ -100,12 +101,28 @@ echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$*" >> "$TRAC
                 path = first.split("|")[0]
                 self.assertTrue(all(line.startswith(f"{path}|{pattern}|1|0|{reader}|") for line in lines))
                 paths.add(path)
-                for phase in (first, final):
+                for stage, phase in enumerate((first, final)):
+                    # Both numbered jobs must keep the same data, runtime and schedule settings.
+                    if index in ("1", "2"):
+                        cmd = phase.split("|", 5)[-1].split()
+                        shared = [x for x in cmd if not x.startswith(
+                            ("optimizer=", "muon-legacy-", "lr=", "min-lr=", "preloaded_tokenizer_dir="))]
+                        if index == "1":
+                            job1_flags[stage] = shared
+                        else:
+                            self.assertEqual(job1_flags[stage], shared)
                     self.assertIn(f"optimizer={opt} ", phase)
-                    self.assertIn("lr=0.0018 min-lr=0.00018" if pattern else "lr=0.0012 min-lr=0.00012", phase)
+                    self.assertIn("lr=0.005 min-lr=0.0005" if pattern else "lr=0.0012 min-lr=0.00012", phase)
+                    if reader == "indexed":
+                        self.assertIn("dataset_name=swe_pretrain_21mix_indexed ", phase)
+                        self.assertIn("data_prefixes_and_weights=[part-000_text_document] ", phase)
+                        self.assertNotIn("part-000.ids.u16", phase)
+                    else:
+                        self.assertIn("dataset_name=swe_pretrain_21mix ", phase)
+                        self.assertIn("data_prefixes_and_weights=[part-000.ids.u16] ", phase)
                     if pattern:
                         self.assertIn("muon-legacy-ns-steps=5", phase)
-                        self.assertIn("cscfx3_tied_nomtp_muon18", path)
+                        self.assertIn("swe22_r3_indexed_d2_cscfx3_tied_nomtp_muon50_", path)
                 self.assertIn("exit-interval=120", first)
                 self.assertIn("collect 120 32 74767 3668", collect)
                 self.assertNotIn("exit-interval", final)

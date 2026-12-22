@@ -26,21 +26,9 @@ MTP_DATASET_HOME="${MTP_DATASET_HOME:-/opt/huawei/dataset/huashan_zhh_wulan_turb
 WARMUP_MTP_DATASET_HOME="${WARMUP_MTP_DATASET_HOME:-/opt/huawei/dataset/warmup_huashan_zhh_wulan_pfs}"  ## 预热盘挂载
 export MIND_SPEED_LOG_LEVEL=ERROR
 
-export SWE_ARM=d2 SWE_DATA_FORMAT=packed
+export SWE_ARM=d2 SWE_DATA_FORMAT=indexed
 source experiments/swe_pretrain/cloud_job.sh
-# The long-form Packed AdamW launcher is retained for its historical checkpoints.
-case "${1:-cscf_muon}" in
-    cscf_muon)
-        swe_prepare r3 cscf_muon
-        optimizer_args=(optimizer=muon-legacy muon-legacy-matched-adamw-rms=0.2
-                        muon-legacy-momentum=0.95 muon-legacy-ns-steps=5 lr=0.0018 min-lr=0.00018)
-        ;;
-    --legacy-adam)
-        swe_prepare r3
-        optimizer_args=(optimizer=adam lr=0.0012 min-lr=0.00012)
-        ;;
-    *) exit 2 ;;
-esac
+swe_prepare r3 cscf_muon
 
 ## ====== launch ====== ##
 swe_run \
@@ -51,8 +39,8 @@ swe_run \
     model_name=ailab_swe_r2 \
     tokenizer_tag=ailab_swe_r2 \
     preloaded_tokenizer_dir="$SWE_TOKENIZER_DIR" \
-    dataset_name=swe_pretrain_21mix \
-    data_prefixes_and_weights="[part-000.ids.u16]" \
+    dataset_name=swe_pretrain_21mix_indexed \
+    data_prefixes_and_weights="[part-000_text_document]" \
     copy_data_to_cache=false \
     data-cache-path="$MTP_DATASET_HOME/megatron_data_cache" \
     tensor-model-parallel-size=1 \
@@ -63,7 +51,12 @@ swe_run \
     global-batch-size="$world" \
     ffn-hidden-size=680 \
     untie-embeddings-and-output-weights=false \
-    "${optimizer_args[@]}" \
+    optimizer=muon-legacy \
+    muon-legacy-matched-adamw-rms=0.2 \
+    muon-legacy-momentum=0.95 \
+    muon-legacy-ns-steps=5 \
+    lr=0.005 \
+    min-lr=0.0005 \
     lr-decay-style=cosine \
     lr-warmup-fraction=0.02 \
     weight-decay=0.1 \

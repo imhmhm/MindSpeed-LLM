@@ -34,7 +34,7 @@ swe_prepare() {
             adam) ;;
             cscf_muon)
                 export SWE_D2_PATTERN=cscfcscfcscf
-                recipe=d2_cscfx3_tied_nomtp_muon18
+                recipe=d2_cscfx3_tied_nomtp_muon50
                 ;;
             *) exit 2 ;;
         esac
