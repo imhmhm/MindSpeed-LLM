@@ -7,6 +7,7 @@ from statistics import mean
 
 import numpy as np
 from compare_scores import load
+from d2_layout import DEFAULT, model_code
 from full_plan import check
 from matched_dev import training_view
 from r3_plan import ARMS, KINDS, OPTS, read, score
@@ -45,6 +46,7 @@ def analyze(folder, rows, tier, arms=ARMS):
         records[name] = dict(
             **tr,
             arm=j["arm"],
+            model_code=model_code(j["arm"], tr.get("pattern", DEFAULT)),
             kind=j["kind"],
             seed=j["seed"],
             steps=j["steps"],

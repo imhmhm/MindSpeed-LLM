@@ -1,5 +1,6 @@
 """Validate the WiseMLOps d2 tied/no-MTP recipe and its actual DP probe."""
 
+from collections import Counter
 import json
 import math
 import os
@@ -9,11 +10,18 @@ import sys
 import time
 from types import SimpleNamespace
 
+from d2_layout import CFCS, DEFAULT, model_code
 from full_plan import check
 
 TOKENS = 78_398_042_433
 PARAMETERS = 55_827_200
 LENGTH = 32768
+
+
+def cloud_recipe():
+    pattern = os.environ.get("SWE_D2_PATTERN", DEFAULT)
+    check(pattern in (DEFAULT, CFCS), "Unrecognized cloud D2 layout")
+    return pattern, "muon-legacy" if pattern == CFCS else "adam"
 
 
 def prefix():
@@ -34,6 +42,11 @@ def render(argv):
     world = int(os.environ["MA_NUM_GPUS"]) * int(os.getenv("MA_NUM_HOSTS", "1"))
     steps = math.ceil(TOKENS / (world * LENGTH))
     limit = prefix()
+    pattern, optimizer = cloud_recipe()
+    if optimizer == "muon-legacy":
+        check(os.environ["SWE_DATA_FORMAT"] == "packed"
+              and "_d2_cfcsx3_tied_nomtp_muon12_" in Path(os.environ["SWE_SAVE"]).name,
+              "Wrong Job 2 reader or checkpoint namespace")
     probe_end = int(os.environ.get("SWE_PROBE_END", "120"))
     for probe in (True, False):
         options = argv[2:] + ([f"exit-interval={probe_end}", f"save-interval={probe_end}"] if probe else [])
@@ -98,6 +111,9 @@ def render(argv):
             "adam-beta1": 0.9,
             "adam-beta2": 0.95,
         }
+        if optimizer == "muon-legacy":
+            required.update({"muon-legacy-matched-adamw-rms": 0.2, "muon-legacy-momentum": 0.95,
+                             "muon-legacy-ns-steps": 5})
         for key, value in required.items():
             check(float(get(key)) == value, "Incorrect flag " + key)
         check(
@@ -108,6 +124,7 @@ def render(argv):
         settings = ablation(
             SimpleNamespace(
                 optimizer=get("optimizer"),
+                muon_legacy_matched_adamw_rms=required.get("muon-legacy-matched-adamw-rms"),
                 lr_decay_style=get("lr-decay-style"),
                 untie_embeddings_and_output_weights="--untie-embeddings-and-output-weights" in flags,
                 lr_warmup_fraction=float(get("lr-warmup-fraction")),
@@ -116,7 +133,8 @@ def render(argv):
         check(
             settings["tied"]
             and not settings["mtp"]
-            and settings["optimizer"] == "adam"
+            and settings["optimizer"] == optimizer
+            and settings.get("pattern", DEFAULT) == pattern
             and settings["scheduler"] == "cosine"
             and settings["input_scale"] == 0.02 * math.sqrt(512),
             "Wrong R3 profile",
@@ -126,6 +144,7 @@ def render(argv):
                 dict(
                     phase="probe" if probe else "full",
                     world=world,
+                    model_code=model_code("d2", pattern),
                     settings=settings,
                     data=str(path),
                     tokenizer=get("tokenizer-name-or-path"),
@@ -192,11 +211,49 @@ def probe_stats(log, world, horizon, end=120):
     )
 
 
+def check_muon_state(opt, model, step):
+    """Check the 48 block matrices, shared vocabulary, filters and norms from a real save."""
+    import torch
+
+    shapes = {False: Counter(), True: Counter()}
+    for name, p in model.items():
+        if torch.is_tensor(p):
+            projection = name.startswith("backbone.layers.") and name.endswith(".weight")
+            shapes[projection][tuple(p.shape)] += 1
+    check(sum(shapes[True].values()) == 48
+          and sum(math.prod(shape) * n for shape, n in shapes[True].items()) == 22_757_376
+          and sum(math.prod(shape) * n for shape, n in shapes[False].items()) == 33_069_824,
+          "Unexpected tied D2 parameter split")
+    seen = set()
+    for group in opt["param_groups"]:
+        muon = group.get("use_muon", False)
+        if muon:
+            check(group["ns_steps"] == 5 and group["nesterov"] and group["momentum"] == 0.95
+                  and group["matched_adamw_rms"] == 0.2, "Wrong Muon settings")
+        else:
+            check(group["step"] == step and tuple(group["adamw_betas"]) == (0.9, 0.95),
+                  "Wrong AdamW step or betas")
+        keys = ("muon_buffer",) if muon else ("adamw_exp_avg", "adamw_exp_avg_sq")
+        for idx in group["params"]:
+            check(idx not in seen and idx in opt["state"], "Missing or repeated optimizer parameter")
+            seen.add(idx)
+            state = opt["state"][idx]
+            check(all(key in state for key in keys), "Wrong optimizer state type")
+            shape = tuple(state[keys[0]].shape)
+            check(shapes[muon][shape] > 0, "Misrouted Muon/AdamW parameter")
+            shapes[muon][shape] -= 1
+            for key in keys:
+                check(tuple(state[key].shape) == shape and torch.isfinite(state[key]).all(),
+                      "Invalid optimizer state " + key)
+    check(seen == set(opt["state"]) and not any(+c for c in shapes.values()), "Incomplete Muon state")
+
+
 def validate_state(obj, recipe, step, world, horizon, seed):
     import torch
     from r3_recipe import ablation
 
     a = obj["args"]
+    pattern, optimizer = cloud_recipe()
     check(
         horizon == math.ceil(TOKENS / (world * LENGTH))
         and a.train_iters == a.lr_decay_iters == horizon
@@ -209,7 +266,7 @@ def validate_state(obj, recipe, step, world, horizon, seed):
         == a.context_parallel_size
         == 1
         and a.bf16
-        and a.optimizer == "adam"
+        and a.optimizer == optimizer
         and a.lr == 0.0012
         and a.min_lr == 0.00012
         and a.lr_decay_style == "cosine"
@@ -229,6 +286,7 @@ def validate_state(obj, recipe, step, world, horizon, seed):
         and recipe["ablation"]["tied"]
         and not recipe["ablation"]["mtp"]
         and recipe["arm"] == "d2"
+        and recipe.get("model_code", model_code("d2", pattern)) == model_code("d2", pattern)
         and recipe["train"]["paired_prefix"] == prefix()
         and recipe["train"]["tokens"] == TOKENS
         and recipe["objective"] == "swarm",
@@ -244,7 +302,19 @@ def validate_state(obj, recipe, step, world, horizon, seed):
     check(
         all(torch.isfinite(t).all() for t in model.values() if torch.is_tensor(t)), "Non-finite parameter"
     )
-    states = obj["optimizer"]["optimizer"]["state"]
+    opt = obj["optimizer"]["optimizer"]
+    if optimizer == "muon-legacy":
+        check(recipe["optimization"] == "muon_legacy_adamw_cosine"
+              and recipe["ablation"]["pattern"] == pattern and recipe["ablation"]["muon_rms"] == 0.2
+              and a.muon_legacy_momentum == 0.95 and a.muon_legacy_ns_steps == 5 and a.muon_legacy_nesterov,
+              "Wrong Muon checkpoint recipe")
+        for i, kind in enumerate(pattern):
+            check((f"backbone.layers.{i}.taps" in model) == (kind == "c")
+                  and (f"backbone.layers.{i}.ktaps" in model) == (kind != "c"),
+                  "Wrong D2 checkpoint layout")
+        check_muon_state(opt, model, step)
+        return
+    states = opt["state"]
     for key in ("exp_avg", "exp_avg_sq"):
         check(
             sum(x[key].numel() for x in states.values()) == PARAMETERS
@@ -283,7 +353,9 @@ def verify(step, world, horizon, seed, *, legacy=False):
     path = save / f"iter_{step:07d}" / "mp_rank_00/model_optim_rng.pt"
     obj = torch.load(path, weights_only=False, map_location="cpu", mmap=True)
     validate_state(obj, json.loads((save / "recipe.json").read_text()), step, world, horizon, seed)
-    report = dict(step=step, world=world, horizon=horizon, seed=seed, parameters=PARAMETERS, verified=True)
+    pattern, optimizer = cloud_recipe()
+    report = dict(step=step, world=world, horizon=horizon, seed=seed, parameters=PARAMETERS, verified=True,
+                  model_code=model_code("d2", pattern), optimizer=optimizer, lr=obj["args"].lr)
     if legacy:
         log = (save / "probe.log").read_text(errors="replace")
         check(

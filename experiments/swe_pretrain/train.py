@@ -18,6 +18,7 @@ from models import backbone, initialize, weighted_ce, BOS, EOS, VOCAB
 from packed import Packed
 from objective import role_weights, auxiliary_scale, conjugate_map, valid_categories
 from auxiliary import Horizon
+from d2_layout import DEFAULT, model_code
 from r3_recipe import ablation, matrix_names, muon_route, share
 
 
@@ -69,9 +70,15 @@ def datasets(counts):
                 signature["optimization"] = "muon_legacy_adamw_cosine"
             if settings["scheduler"] == "sr49_fixed":
                 signature["optimization"] = signature["optimization"].removesuffix("cosine") + "sr49_fixed"
+        code = model_code(signature["arm"], os.environ.get("SWE_D2_PATTERN", DEFAULT))
+        signature["model_code"] = code
+        print(f"SWE model_code={code} optimizer={args.optimizer} peak={args.lr}", flush=True)
         manifest = Path(os.environ["SWE_SAVE"]) / "recipe.json"
         if manifest.exists():
-            if json.loads(manifest.read_text()) != signature:
+            old = json.loads(manifest.read_text())
+            # Existing R2/R3 checkpoints predate display codes. Derive them without rewriting.
+            old.setdefault("model_code", model_code(old["arm"], old.get("ablation", {}).get("pattern", DEFAULT)))
+            if old != signature:
                 raise ValueError("Checkpoint directory belongs to a different SWE recipe or training stream")
         else:
             manifest.write_text(json.dumps(signature, indent=2))

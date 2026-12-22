@@ -6,6 +6,8 @@ import os
 from torch import nn
 from torch.nn import functional as F
 
+from d2_layout import model_code
+
 
 def scale_for(arm):
     input_std = {"d2": 0.02, "inkling": 1 / 512}[arm]
@@ -26,9 +28,10 @@ def ablation(args):
         raise ValueError("Inconsistent WiseMLOps and model embedding settings")
     layout = {}
     if "SWE_D2_PATTERN" in os.environ:
-        if os.environ["SWE_ARM"] != "d2" or mtp or tied:
-            raise ValueError("Layer-order trial requires untied d2 without MTP")
+        if os.environ["SWE_ARM"] != "d2" or mtp:
+            raise ValueError("Layer-order trial requires D2 without MTP")
         layout["pattern"] = os.environ["SWE_D2_PATTERN"]
+        model_code("d2", layout["pattern"])
     return dict(
         **layout,
         tied=tied,

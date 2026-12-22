@@ -1,10 +1,16 @@
 # 22.8M SWE-PreTrain on Ascend 910B1
 
-This experiment compares the published single-pass Inkling 2 Mini backbone with a d2 hybrid of similar non-embedding size. The current matrix crosses the two backbones with AILab digit/CJK and the author’s CopyTikTok. Each model has untied input and output embeddings. Both arms train with native Megatron DP, AdamW, and the same role/copy, conjugate-CE and two tool-MTP losses. The 3/91 result in the blog uses the published 62.88B-token checkpoint and a separate execution harness.
+This experiment compares the published single-pass Inkling 2 Mini backbone with a d2 hybrid of similar non-embedding size. The original matrix crossed the two backbones with AILab digit/CJK and the author’s CopyTikTok. Its baseline models used untied input and output embeddings. Both arms train with native Megatron DP, AdamW, and the same role/copy, conjugate-CE and two tool-MTP losses. The 3/91 result in the blog uses the published 62.88B-token checkpoint and a separate execution harness.
+
+## Full-data R3 jobs
+
+Use `wisemlops/jobs/job_launcher_swe.sh` with `JOB_INDEX=1` for D2-CCFS-CFCSx2 (AdamW, IndexedDataset) or `JOB_INDEX=2` for D2-CFCSx3 (Muon + AdamW, Packed). Both use one shared vocabulary matrix, no MTP, and a 0.0012 cosine peak. D2-CSCFx3 denotes the distinct cycle with global attention in layers 4, 8 and 12. See [the launch guide](FULL.md) for storage and resume settings.
 
 ## Local R3 queue
 
 Run `python experiments/swe_pretrain/r3_matrix.py "$ROOT"` from the framework checkout to resume a stopped local queue. The scheduler reads `$ROOT/results/swe_pretrain/r3/active_scope.json` at startup. For a d2-only 2B pass after the full 0.4B matrix, the file contains `{"tier":"2b","active":["d2"],"paused":["inkling"]}`. Keep the original shortlist and checkpoint directories intact. The filtered queue reuses completed scores, writes `analysis_2b_d2.json`, then schedules one fixed-step AILab WSD comparison and stops. The two-backbone schedule remains available when no scope file exists.
+
+The optional `python experiments/swe_pretrain/r3_lr_extension.py "$ROOT"` previews the extra AILab 0.4B trials. Adding `--after-d2` waits for the D2 scheduler lock and a successful end to the original 2B and WSD jobs. The higher 0.0018 peak and the new tied CFCS pair are recorded independently in `r3/lr_extension`.
 
 ## Current 21-source release
 

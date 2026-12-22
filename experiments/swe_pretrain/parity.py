@@ -15,6 +15,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("out", type=Path)
     p.add_argument("--tied", action="store_true")
+    p.add_argument("--d2-only", action="store_true")
     args = p.parse_args()
     torch.manual_seed(3668)
     ids = torch.randint(VOCAB, (319,))
@@ -22,7 +23,7 @@ def main():
     cu = torch.tensor([0, 43, 319], dtype=torch.int32)
     w = torch.tensor(role_weights(0.84))[torch.arange(len(ids)) % 10]
     rows = {}
-    for name in ("inkling", "d2"):
+    for name in (("d2",) if args.d2_only else ("inkling", "d2")):
         cpu = backbone(name, optimized=False)
         initialize(cpu, 3668)
         model = backbone(name)
@@ -64,6 +65,7 @@ def main():
         drift = rel(hn.detach().cpu(), h.detach())
         gradient = (sqerr / norm) ** 0.5
         rows[name] = dict(
+            model_code=getattr(cpu, "model_code", name),
             non_embedding=sum(p.numel() for p in model.parameters()) - (1 if args.tied else 2) * VOCAB * 512,
             hidden_l2=drift,
             weighted_ce_cpu=float(a),

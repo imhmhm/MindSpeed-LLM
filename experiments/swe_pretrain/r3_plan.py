@@ -3,6 +3,7 @@
 from collections import defaultdict
 import json
 
+from d2_layout import DEFAULT, model_code
 from full_plan import check
 from paired_budget import budget
 from matched_dev import training_view
@@ -121,6 +122,8 @@ def score(folder, job):
         "Incomplete run " + name,
     )
     result = read(run / view / "summary.json")
+    code = model_code(job["arm"], job["trial"].get("pattern", DEFAULT))
+    check(p.get("model_code", code) == result.get("model_code", code) == code, "Wrong layout " + name)
     # Existing summaries predate the renderer hash. Only admit those from legacy plans.
     template = result.get("template_sha256")
     if "evaluation_view" not in p and "template_sha256" not in result:

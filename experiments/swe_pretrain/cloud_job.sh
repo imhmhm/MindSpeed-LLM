@@ -2,6 +2,7 @@
 # Shared SWE scheduling. The numbered WiseMLOps jobs own the exact launch command.
 swe_prepare() {
     profile=$1
+    local recipe=d2_tied_nomtp_adam12
     unset SWE_R3 SWE_TIE SWE_MTP SWE_PAIRED_PREFIX SWE_SR49_FIXED SWE_STAGE_CACHE SWE_D2_PATTERN
     export SWE_TOKENIZER=ailab SWE_REV=r2 SWE_MANIFEST=ready.json
     export SWE_LOSS=swarm SWE_ATTENTION=split TASK_QUEUE_ENABLE=2 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
@@ -29,6 +30,14 @@ swe_prepare() {
     esac
     if [[ $profile == r3 ]]; then
         export SWE_R3=1 SWE_TIE=1 SWE_MTP=0
+        case "${2:-adam}" in
+            adam) ;;
+            cfcs_muon)
+                export SWE_D2_PATTERN=cfcscfcscfcs
+                recipe=d2_cfcsx3_tied_nomtp_muon12
+                ;;
+            *) exit 2 ;;
+        esac
         args+=(--emit-prefix)
     fi
     echo "SWE node=$rank mode=$mode data_format=$SWE_DATA_FORMAT warmup=$SWE_DATA task=$SWE_ASSETS"
@@ -48,7 +57,7 @@ swe_prepare() {
     if [[ $profile == r3 ]]; then
         [[ -n "$prefix_json" ]] || exit 2
         export SWE_PAIRED_PREFIX="$prefix_json"
-        run_id="swe22_r3${suffix}_d2_tied_nomtp_adam12_${hash}_dp${world}_s${seed}${SWE_RUN_ID:+_${SWE_RUN_ID}}"
+        run_id="swe22_r3${suffix}_${recipe}_${hash}_dp${world}_s${seed}${SWE_RUN_ID:+_${SWE_RUN_ID}}"
     else
         run_id=${SWE_RUN_ID:-swe22_r2${suffix}_${SWE_ARM}_${hash}_dp${world}_s${seed}}
     fi

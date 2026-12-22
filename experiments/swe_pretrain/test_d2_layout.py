@@ -1,0 +1,88 @@
+"""D2 layer codes, weight permutations and isolated WiseMLOps job routing."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+
+from d2_layout import CFCS, CSCF, DEFAULT, init_order, model_code
+
+
+class LayoutTest(unittest.TestCase):
+    def test_global_layers(self):
+        for pattern, code, full, window in [
+            (DEFAULT, "D2-CCFS-CFCSx2", [3, 6, 10], [4, 8, 12]),
+            (CFCS, "D2-CFCSx3", [2, 6, 10], [4, 8, 12]),
+            (CSCF, "D2-CSCFx3", [4, 8, 12], [2, 6, 10]),
+        ]:
+            self.assertEqual(model_code("d2", pattern), code)
+            order = init_order(pattern)
+            self.assertEqual(sorted(order), list(range(12)))
+            self.assertEqual("".join(DEFAULT[i] for i in order), pattern)
+            self.assertEqual([i for i, k in enumerate(pattern, 1) if k == "f"], full)
+            self.assertEqual([i for i, k in enumerate(pattern, 1) if k == "s"], window)
+        self.assertEqual(init_order(DEFAULT), list(range(12)))
+        self.assertEqual(init_order(CFCS), [0, 2, 1, *range(3, 12)])
+        with self.assertRaises(ValueError):
+            init_order("cfcs")
+
+    def test_full_job_and_legacy_packed(self):
+        # Exercise both phases and the score command without training or touching a real mount.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            jobs = src / "wisemlops/jobs"
+            jobs.mkdir(parents=True)
+            (jobs.parent / "launch.py").touch()
+            here = Path(__file__).resolve().parent
+            for p in (here.parents[1] / "wisemlops/jobs").glob("*swe*.sh"):
+                script = "\n".join(line for line in p.read_text().splitlines()
+                                   if not line.startswith("source /usr/local/Ascend/"))
+                (jobs / p.name).write_text(script.replace("local temp_root=/cache", "local temp_root=$TMPDIR") + "\n")
+            common = src / "experiments/swe_pretrain"
+            common.mkdir(parents=True)
+            shutil.copy(here / "cloud_job.sh", common)
+            stub = root / "python"
+            stub.write_text("""#!/bin/bash
+if [[ "$1" == */full_plan.py ]]; then
+    echo '74767 1908 78398042433 998d4f0b69d7 {"kind":"ailab"}'
+    exit
+fi
+echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$*" >> "$TRACE"
+""")
+            stub.chmod(0o700)
+            (root / "torchrun").symlink_to(stub)
+            env = dict(os.environ, PATH=tmp+":"+os.environ["PATH"], TMPDIR=tmp, MTP_SOURCE=str(src),
+                       MTP_CODE_DIR=str(root / "run"), MTP_DATASET_HOME=tmp, SWE_SEED="3668",
+                       WARMUP_MTP_DATASET_HOME=tmp, MA_NUM_HOSTS="4", MA_NUM_GPUS="8", VC_TASK_INDEX="0",
+                       MA_TASK_NAME="test", MA_VJ_NAME="test", SWE_D2_PATTERN=CSCF, SWE_EVAL="1",
+                       SWE_MODE="full", SWE_DATA_FORMAT="packed", SWE_RUN_ID="", TRACE=str(root / "trace"))
+            paths = set()
+            for index, pattern, opt, reader in [
+                ("1", "", "adam", "indexed"), ("2", CFCS, "muon-legacy", "packed"), ("old", "", "adam", "packed")
+            ]:
+                file = "mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh" if index == "old" else "job_launcher_swe.sh"
+                Path(env["TRACE"]).write_text("")
+                subprocess.run(["bash", str(jobs / file)], cwd=root, env=dict(env, JOB_INDEX=index),
+                               capture_output=True, check=True)
+                lines = Path(env["TRACE"]).read_text().splitlines()
+                self.assertEqual(len(lines), 5)
+                first, collect, final, verify, score = lines
+                path = first.split("|")[0]
+                self.assertTrue(all(line.startswith(f"{path}|{pattern}|1|0|{reader}|") for line in lines))
+                paths.add(path)
+                for phase in (first, final):
+                    self.assertIn(f"optimizer={opt} ", phase)
+                    self.assertIn("lr=0.0012 min-lr=0.00012", phase)
+                    if pattern:
+                        self.assertIn("muon-legacy-ns-steps=5", phase)
+                        self.assertIn("cfcsx3_tied_nomtp_muon12", path)
+                self.assertIn("exit-interval=120", first)
+                self.assertIn("collect 120 32 74767 3668", collect)
+                self.assertNotIn("exit-interval", final)
+                self.assertIn("verify 74767 32 74767 3668", verify)
+                self.assertIn("swe_dev_local", score)
+                self.assertTrue(score.endswith("score_local"))
+            self.assertEqual(len(paths), 3)

@@ -14,6 +14,7 @@ from stream_v2 import TAGS,digest
 from timings import summarize
 from paired_budget import budget
 from matched_dev import check_dev, training_view
+from d2_layout import DEFAULT, model_code
 
 def dump(path,data):
     tmp=path.with_suffix('.tmp')
@@ -92,7 +93,7 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
               template_sha256=data['template_sha256'],tokenizer_sha256=data['tokenizer_sha256'],
               evaluation_view=view,dev_sha256=digest(dev/'ready.json'),manifest_sha256=digest(training/marker),
               code=subprocess.check_output(['git','rev-parse','HEAD'],cwd=FRAMEWORK,text=True).strip(),
-              source_hashes={n:digest(HERE/n) for n in ('train.py','models.py','objective.py','packed.py','matched_dev.py','score_dev.py','auxiliary.py')})
+              source_hashes={n:digest(HERE/n) for n in ('train.py','models.py','d2_layout.py','objective.py','packed.py','matched_dev.py','score_dev.py','auxiliary.py')})
     wsd = trial is not None and trial.get("scheduler") == "sr49_fixed"
     for key in ("SWE_PAIRED_PREFIX", "SWE_R3", "SWE_TIE", "SWE_MTP", "SWE_SR49_FIXED", "SWE_D2_PATTERN"):
         env.pop(key, None)
@@ -136,6 +137,7 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
         assert json.loads(native.read_text())['train']==data
         plan.update(data_format='indexed',indexed_sha256=digest(native))
         plan['source_hashes']['indexed_swe.py']=digest(HERE/'indexed_swe.py')
+    plan["model_code"] = model_code(arm, env.get("SWE_D2_PATTERN", DEFAULT))
     if preview:
         return plan
     receipt=folder/'plan.json'

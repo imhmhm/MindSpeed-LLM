@@ -14,6 +14,7 @@ import torch.nn.functional as F
 import torch_npu
 
 from matched_dev import check_checkpoint
+from d2_layout import DEFAULT, model_code
 from models import backbone, BOS, EOS, COPY
 
 
@@ -96,7 +97,7 @@ def main():
         state = torch.load(a.checkpoint, weights_only=False, map_location="cpu")
         settings = recipe.get("ablation", {})
         if a.arm == "d2":
-            os.environ["SWE_D2_PATTERN"] = settings.get("pattern", "ccfscfcscfcs")
+            os.environ["SWE_D2_PATTERN"] = settings.get("pattern", DEFAULT)
         model = backbone(a.arm)
         if settings.get("tied"):
             from r3_recipe import share
@@ -148,6 +149,7 @@ def main():
         assert nbytes == meta["args_bytes"] == 6968299
         result = dict(
             arm=a.arm,
+            model_code=model_code(a.arm, os.environ.get("SWE_D2_PATTERN", DEFAULT)),
             checkpoint=str(a.checkpoint),
             N=len(rows),
             argument_bytes=nbytes,

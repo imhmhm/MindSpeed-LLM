@@ -11,6 +11,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from d2_layout import DEFAULT, init_order, model_code
+
 COPY = os.environ.get("SWE_TOKENIZER", "ailab") == "copy"
 VOCAB, BOS, EOS, EOT = (32768, 32754, 32755, 32758) if COPY else (64509, 1, 2, 340)
 
@@ -212,14 +214,10 @@ class Hybrid(nn.Module):
         super().__init__()
         self.embed = nn.Embedding(VOCAB, 512)
         # Draw all weights in the historical order, including the convolution taps.
-        default = "ccfscfcscfcs"
-        self.pattern = os.environ.get("SWE_D2_PATTERN", default)
-        self.init_order = list(range(12))
-        if self.pattern == "cfcs" * 3:
-            self.init_order[1:3] = [2, 1]
-        elif self.pattern != default:
-            raise ValueError("Unsupported SWE d2 pattern")
-        layers = [HybridBlock(k) for k in default]
+        self.pattern = os.environ.get("SWE_D2_PATTERN", DEFAULT)
+        self.model_code = model_code("d2", self.pattern)
+        self.init_order = init_order(self.pattern)
+        layers = [HybridBlock(k) for k in DEFAULT]
         self.layers = nn.ModuleList(layers[i] for i in self.init_order)
         self.norm = nn.Parameter(torch.ones(512))
         self.lm_head = nn.Linear(512, VOCAB, bias=False)

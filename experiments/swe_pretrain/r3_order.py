@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from full_plan import check
+from d2_layout import model_code
 from matched_dev import training_view
 from r3_plan import read, score
 from r3_results import interval, load
@@ -33,7 +34,7 @@ def compare(folder, jobs):
         path = folder / name
         timer = read(path / "timings.json")
         results.append(dict(name=name, bpb=bpb, evaluation_view=training_view(j["kind"]),
-                            pattern=j["trial"]["pattern"],
+                            pattern=j["trial"]["pattern"], model_code=model_code("d2", j["trial"]["pattern"]),
                             throughput=timer["all_steps_tokens_s_npu"],
                             train_seconds=timer["reported_train_seconds"]))
         dev.append(load(path / training_view(j["kind"])))

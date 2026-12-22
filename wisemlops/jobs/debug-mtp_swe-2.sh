@@ -28,7 +28,19 @@ export MIND_SPEED_LOG_LEVEL=ERROR
 
 export SWE_ARM=d2 SWE_DATA_FORMAT=packed
 source experiments/swe_pretrain/cloud_job.sh
-swe_prepare r3
+# The long-form Packed AdamW launcher is retained for its historical checkpoints.
+case "${1:-cfcs_muon}" in
+    cfcs_muon)
+        swe_prepare r3 cfcs_muon
+        optimizer_args=(optimizer=muon-legacy muon-legacy-matched-adamw-rms=0.2
+                        muon-legacy-momentum=0.95 muon-legacy-ns-steps=5)
+        ;;
+    --legacy-adam)
+        swe_prepare r3
+        optimizer_args=(optimizer=adam)
+        ;;
+    *) exit 2 ;;
+esac
 
 ## ====== launch ====== ##
 swe_run \
@@ -51,7 +63,7 @@ swe_run \
     global-batch-size="$world" \
     ffn-hidden-size=680 \
     untie-embeddings-and-output-weights=false \
-    optimizer=adam \
+    "${optimizer_args[@]}" \
     lr=0.0012 \
     min-lr=0.00012 \
     lr-decay-style=cosine \
