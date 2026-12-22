@@ -101,15 +101,18 @@ def follow(controller, wrapper):
 
 def take_over_d2(controller, wrapper):
     """Adopt only a verified in-progress WiseMLOps d2 launcher at a queue change."""
-    req = read(dest / "order_cfcs/request.json")
+    selected = read(dest / "d2_schedule/selected.json")["jobs"]
     check(read(dest / "active_scope.json")["active"] == ["d2"], "Expected d2-only queue")
     p, w = (Path("/proc") / str(pid) for pid in (controller, wrapper))
     parent, launcher = process_id(controller), process_id(wrapper)
     children = p / "task" / str(controller) / "children"
     current = read(dest / "status.json")
     name = current["name"]
-    check(current["phase"] == "running" and name == req["finish_first"], "Wrong active job")
+    [expected] = [j for j in selected if j["trial"]["name"] == name]
+    check(current["phase"] == "running" and expected["arm"] == "d2", "Wrong active job")
     job = read(dest / name / "plan.json")
+    check(job["trial"] == expected["trial"] and job["paired_prefix"] == expected["limit"],
+          "Launcher is outside the active D2 plan")
     check(job["arm"] == "d2" and current["tier"] == "2b" and job["steps"] == current["steps"], "Not an active d2 job")
     cmd = (w / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
     check(controller > 1 and wrapper > 1 and launcher and parent and
@@ -120,7 +123,7 @@ def take_over_d2(controller, wrapper):
           (w / "fd/1").resolve() == (dest / name / "train.log").resolve() and cmd == job["command"],
           "Scheduler or launcher identity changed")
     check(not get_checkpoint(base.saves / name, job["steps"]), "Endpoint already written")
-    handoff = dest / "order_cfcs/handoff.json"
+    handoff = dest / "d2_schedule/handoff.json"
     base.dump(handoff, dict(name=name, parent=parent, launcher=launcher, time=now()))
     check(parent == process_id(controller) and launcher == process_id(wrapper)
           and children.read_text().split() == [str(wrapper)], "Queue is changing")
@@ -255,7 +258,9 @@ def launch(opts, plan):
     lock = (dest.parent / "quality.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     base.dump(dest / "owns_queue.json", dict(pid=os.getpid(), start=now(), previous=OLD, launcher=launcher))
-    handoff = dest / "order_cfcs/handoff.json"
+    handoff = dest / "d2_schedule/handoff.json"
+    if not handoff.exists():
+        handoff = dest / "order_cfcs/handoff.json"
     if handoff.exists():
         prev = read(handoff)
         running = tuple(prev["launcher"])

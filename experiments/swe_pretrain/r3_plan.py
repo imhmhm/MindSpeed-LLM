@@ -5,6 +5,7 @@ import json
 
 from full_plan import check
 from paired_budget import budget
+from matched_dev import training_view
 
 ARMS = ("d2", "inkling")
 KINDS = ("copy", "ailab")
@@ -105,7 +106,8 @@ def jobs(pairs, tier, choices=None):
 def score(folder, job):
     name = job["trial"]["name"]
     run = folder / name
-    if not (run / "original/summary.json").exists():
+    view = training_view(job["kind"])
+    if not (run / view / "summary.json").exists():
         return None
     p = read(run / "plan.json")
     m = read(run / "timings.json")
@@ -118,21 +120,23 @@ def score(folder, job):
         and p["seed"] == job["seed"],
         "Incomplete run " + name,
     )
-    if job["kind"] == "ailab" and not (run / "local/summary.json").is_file():
-        return None
-    for view in (("local", "original") if job["kind"] == "ailab" else ("original",)):
-        result = read(run / view / "summary.json")
-        check(
-            result["evaluation_view"] == view
-            and result["N"] == 495
-            and result["arm"] == job["arm"]
-            and result["tokenizer_sha256"] == p["tokenizer_sha256"]
-            and f'/{name}/iter_{job["steps"]:07d}/' in result["checkpoint"],
-            "Wrong score " + name,
-        )
+    result = read(run / view / "summary.json")
+    # Existing summaries predate the renderer hash. Only admit those from legacy plans.
+    template = result.get("template_sha256")
+    if "evaluation_view" not in p and "template_sha256" not in result:
+        template = p["template_sha256"]
+    check(
+        result["evaluation_view"] == p.get("evaluation_view", view) == view
+        and result["N"] == 495 and result["context"] == 32768
+        and result["arm"] == job["arm"]
+        and result["tokenizer_sha256"] == p["tokenizer_sha256"]
+        and template == p["template_sha256"]
+        and f'/{name}/iter_{job["steps"]:07d}/' in result["checkpoint"],
+        "Wrong score " + name,
+    )
     check(
         result["argument_bytes"] == 6968299 and 0 < result["agentic_bpb"] < float("inf"),
-        "Invalid original Dev",
+        "Invalid matched Dev",
     )
     return result["agentic_bpb"]
 

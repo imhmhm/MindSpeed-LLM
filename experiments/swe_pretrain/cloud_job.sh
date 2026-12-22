@@ -100,13 +100,11 @@ swe_run() {
         "$@"
     fi
     if [[ "$mode" == full && $rank == 0 && ${SWE_EVAL:-1} == 1 ]]; then
-        local ckpt view
+        local ckpt
         ckpt=$(printf '%s/iter_%07d/mp_rank_00/model_optim_rng.pt' "$SWE_SAVE" "$steps")
-        for view in original local; do
-            if [[ ! -s "$SWE_SAVE/score_$view/summary.json" ]]; then
-                torchrun --nnodes=1 --nproc-per-node="$MA_NUM_GPUS" --master-port=60555 \
-                    experiments/swe_pretrain/score_dev.py "$SWE_ARM" "$ckpt" "$base/swe_dev_$view" "$SWE_SAVE/score_$view"
-            fi
-        done
+        if [[ ! -s "$SWE_SAVE/score_local/summary.json" ]]; then
+            torchrun --nnodes=1 --nproc-per-node="$MA_NUM_GPUS" --master-port=60555 \
+                experiments/swe_pretrain/score_dev.py "$SWE_ARM" "$ckpt" "$SWE_DEV" "$SWE_SAVE/score_local"
+        fi
     fi
 }

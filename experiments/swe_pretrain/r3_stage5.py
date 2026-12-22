@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import local_matrix as base
 from full_plan import check
 from r3_matrix import idle
+from matched_dev import training_view
 from r3_plan import ARMS, read, score
 from r3_results import interval, load
 
@@ -66,11 +67,12 @@ def run_d2(dest, rows, execute):
     execute(jobs)
     j, = jobs
     name, control = j["trial"]["name"], j["trial"]["control"]
+    view = training_view(j["kind"])
     bpb = score(dest, j)
     check(bpb is not None, "Missing WSD Dev score")
     base.dump(dest / "analysis_wsd_d2.json", {name: dict(
         control=control, wsd_bpb=bpb, cosine_bpb=metrics[control]["bpb"],
-        wsd_minus_cosine=interval(load(dest / name / "original"), load(dest / control / "original")),
+        evaluation_view=view, wsd_minus_cosine=interval(load(dest / name / view), load(dest / control / view)),
         timing=read(dest / name / "timings.json"),
     )})
 
@@ -123,13 +125,14 @@ def main():
             idle()
             base.dump(dest / "stage5_state.json", dict(name=name, phase="running"))
             base.run_arm(**j)
+        view = training_view(j["kind"])
         bpb = score(dest, j)
         check(bpb is not None, "Missing WSD Dev score")
         report[name] = dict(
             control=control,
             wsd_bpb=bpb,
             cosine_bpb=metrics[control]["bpb"],
-            wsd_minus_cosine=interval(load(dest / name / "original"), load(dest / control / "original")),
+            evaluation_view=view, wsd_minus_cosine=interval(load(dest / name / view), load(dest / control / view)),
             timing=read(dest / name / "timings.json"),
         )
         base.dump(dest / "analysis_wsd.json", report)

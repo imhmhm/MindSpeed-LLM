@@ -15,6 +15,8 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from matched_dev import check_dev, training_view
+
 TRANSIENT_ERRORS = (errno.ENOENT, errno.ESTALE, errno.EAGAIN, errno.ETIMEDOUT)
 
 
@@ -233,22 +235,15 @@ def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wai
     for name, expected in reference.items():
         check(digest(source / "swe_reference" / name) == expected, "Wrong reference file " + name)
     files = []
-    for view in ("local", "original"):
-        sub = source / ("swe_dev_" + view)
-        d = json.loads((sub / "ready.json").read_text())
-        check(
-            d["view"] == view
-            and d["docs"] == 495
-            and d["args_bytes"] == 6968299
-            and d["tokenizer_sha256"] == m["tokenizer_sha256"],
-            "Wrong Dev split",
-        )
-        check(set(d["streams_sha256"]) == {"ids.u16", "cats.u8", "docs.jsonl"}, "Incomplete Dev split")
-        for name, sha in d["streams_sha256"].items():
-            check(digest(sub / name) == sha, "Invalid Dev file " + name)
+    sub = source / ("swe_dev_" + training_view(m["kind"]))
+    d = json.loads((sub / "ready.json").read_text())
+    check_dev(m, d)
+    check(set(d["streams_sha256"]) == {"ids.u16", "cats.u8", "docs.jsonl"}, "Incomplete Dev split")
+    for name, sha in d["streams_sha256"].items():
+        check(digest(sub / name) == sha, "Invalid Dev file " + name)
     if indexed:
         check(
-            info["validation"] == json.loads((source / "swe_dev_local/ready.json").read_text()),
+            info["validation"] == d,
             "Indexed validation does not match local Dev",
         )
         check(len(info["parts"]) == len(m["parts"]), "Missing indexed shards")

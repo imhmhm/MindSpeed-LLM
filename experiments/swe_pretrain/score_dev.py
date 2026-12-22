@@ -13,6 +13,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 import torch_npu
 
+from matched_dev import check_checkpoint
 from models import backbone, BOS, EOS, COPY
 
 
@@ -71,6 +72,9 @@ def main():
     a = p.parse_args()
     if a.closing and a.arm == "published":
         p.error("The closing-piece signature belongs to the local AILab tokenizer")
+    meta = json.loads((a.dev / "ready.json").read_text())
+    recipe = None if a.arm == "published" else json.loads((a.checkpoint.parents[2] / "recipe.json").read_text())
+    check_checkpoint(recipe, a.arm, "copy" if COPY else "ailab", meta)
     sys.path.insert(0, os.environ["SWE_UPSTREAM"])
     from swe_pretrain.bpb import plan
 
@@ -90,7 +94,7 @@ def main():
         model.to(device=device).eval()
     else:
         state = torch.load(a.checkpoint, weights_only=False, map_location="cpu")
-        settings = json.loads((a.checkpoint.parents[2] / "recipe.json").read_text()).get("ablation", {})
+        settings = recipe.get("ablation", {})
         if a.arm == "d2":
             os.environ["SWE_D2_PATTERN"] = settings.get("pattern", "ccfscfcscfcs")
         model = backbone(a.arm)
@@ -107,13 +111,6 @@ def main():
         bos, eos = (None if COPY else BOS), EOS
         model.to(device=device, dtype=torch.bfloat16).eval()
     del state
-    meta = json.loads((a.dev / "ready.json").read_text())
-    if a.arm != "published":
-        if meta.get("kind","ailab") != ("copy" if COPY else "ailab"):
-            raise ValueError("Wrong Dev tokenizer")
-        recipe = json.loads((a.checkpoint.parents[2] / "recipe.json").read_text())
-        if recipe["arm"] != a.arm or recipe["train"]["tokenizer_sha256"] != meta["tokenizer_sha256"]:
-            raise ValueError("Wrong model or tokenizer for this checkpoint")
     docs = [json.loads(s) for s in (a.dev / "docs.jsonl").read_text().splitlines()]
     ids = np.memmap(a.dev / "ids.u16", dtype="<u2", mode="r")
     cats = np.memmap(a.dev / "cats.u8", dtype="u1", mode="r")
@@ -155,7 +152,8 @@ def main():
             N=len(rows),
             argument_bytes=nbytes,
             context=a.context,
-            evaluation_view=meta.get("view","legacy"),
+            evaluation_view=meta.get("view", "legacy"),
+            template_sha256=meta.get("template_sha256"),
             tokenizer_sha256=meta["tokenizer_sha256"],
         )
         if a.closing:

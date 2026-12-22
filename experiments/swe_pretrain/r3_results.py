@@ -8,6 +8,7 @@ from statistics import mean
 import numpy as np
 from compare_scores import load
 from full_plan import check
+from matched_dev import training_view
 from r3_plan import ARMS, KINDS, OPTS, read, score
 
 
@@ -49,13 +50,14 @@ def analyze(folder, rows, tier, arms=ARMS):
             steps=j["steps"],
             tokens=j["limit"]["tokens"],
             bpb=value,
+            evaluation_view=training_view(j["kind"]),
             throughput=timing["all_steps_tokens_s_npu"],
             actual_tokens_per_second_per_npu=j["limit"]["tokens"] / (8 * seconds),
             sessions_per_second=j["limit"]["docs"] / seconds,
             training_hours=seconds / 3600,
             training_card_hours=seconds * 8 / 3600,
         )
-        dev[name] = load(folder / name / "original")
+        dev[name] = load(folder / name / training_view(j["kind"]))
 
     def compare(l, r):
         tag = l + "__minus__" + r

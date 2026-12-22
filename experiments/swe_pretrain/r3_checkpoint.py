@@ -69,8 +69,11 @@ def verify_probe(save, folder, trial, audit):
         "MTP architecture mismatch",
     )
     ref = json.loads((audit / ("cpu_" + plan["tokenizer"] + ".json")).read_text())
-    variant = "tied" if trial["tied"] else ("base" if trial["mtp"] else "nomtp")
-    expected = ref[plan["arm"]]["variants"][variant]["numel"]
+    variant = ("tied" if trial["tied"] else "base") if trial["mtp"] else "nomtp"
+    expected = dict(ref[plan["arm"]]["variants"][variant]["numel"])
+    if trial["tied"] and not trial["mtp"]:
+        # The untied no-MTP audit has one extra vocabulary matrix in the AdamW group.
+        expected["adamw"] -= state["backbone.lm_head.weight"].numel()
     opt = obj["optimizer"]["optimizer"]
     counts = dict(muon=0, adamw=0)
     seen = set()

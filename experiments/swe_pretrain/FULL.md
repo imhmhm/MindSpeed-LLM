@@ -76,10 +76,10 @@ SWE_MODE=full
 
 1. 新作业默认 `SWE_MODE=full`。先按完整 74,767 步日程训练 120 步。各节点核验本机梯度记录，主节点检查跳步、NaN、MTP 关闭、共享表、模型权重、AdamW 状态、RNG 和第 3,840 条样本的游标。在第 21–120 步计算每卡吞吐，在 `probe.json` 写出余下预计小时，打印 `SWE verified`。同一任务从第 121 步继续。首批样本不会重读，学习率不会重置。仅测速可设置 `SWE_MODE=probe` 后另用 full 恢复。
 2. 仅预检可设 `SWE_MODE=preflight`。按平台变量 `MA_NUM_HOSTS` 与 `MA_NUM_GPUS` 推导卡数，核对两个挂载、训练清单和 WiseMLOps 参数。预检不启动 torchrun。
-3. 中断后用同一入口、拓扑、种子及运行标识恢复。已有完整终点时跳过训练。复跑独立实验时，`SWE_RUN_ID` 作为本入口目录后缀，不要同时写同一目录。训练完成后在首节点 8 卡分别评测 `score_original/summary.json` 和 `score_local/summary.json`，以原文 495 条会话的 AgenticBPB 为主。
+3. 中断后用同一入口、拓扑、种子及运行标识恢复。已有完整终点时跳过训练。复跑独立实验时，`SWE_RUN_ID` 作为本入口目录后缀，不要同时写同一目录。训练完成后仅在首节点 8 卡评测 AILab 训练模板的 495 条会话，写入 `score_local/summary.json`。历史跨模板分数只留档。
 4. 实际每卡吞吐记为 v，32 卡训练时间约为 74,767 × 32,768 ÷ v ÷ 3,600 小时。以本机 AILab d2 1.2e-3 有 MTP、独立词表训练全程 50,770 tokens/s/NPU 作参考，假设 32 卡保留 90% 每卡吞吐，约 14.89 小时、477 卡时。按 80%–95% 为 14.11–16.76 小时。建议预留 18 小时，预热准备和排队时间另计。实际以 32 卡 probe 校准。
 
-**选择依据**　0.4B 等会话初选中，AILab d2 的 3e-4、6e-4、1.2e-3 原文 BPB 为 0.950514、0.877145、0.856304。3e-4 时单独共享为 0.925090，单独去 MTP 为 0.942909，吞吐分别为 50,931、52,455 tokens/s/NPU。联合配置尚无 32 卡全量结果。GBS 从 8 增至 32，会改变更新次数。此次为独立的全量验证，沿用原来的 0.4B、2B 队列。
+**选择依据**　0.4B 等会话初选中，AILab d2 的 3e-4、6e-4、1.2e-3 同模板 BPB 为 0.943512、0.870076、0.849296。3e-4 时单独共享为 0.917280，单独去 MTP 为 0.935491，吞吐分别为 50,931、52,455 tokens/s/NPU。任务 1 共享且无 MTP，全量 32 卡同模板 BPB 为 0.169080。单独的 LR 扫描使用独立输出头和 MTP，尚无法判断联合配置的最优点。GBS 从 8 增至 32，会改变更新次数。此次为独立的全量验证，沿用原来的 0.4B、2B 队列。
 
 ## R2 历史云上入口
 
@@ -93,7 +93,7 @@ SWE_MODE=full
 |---|---|
 | `SWE_MODE=preflight` | 检查全量发布标记、21 路计数、分片长度、词表与 Dev 哈希，打印实际 token、步数和目录后退出。 |
 | `SWE_MODE=probe` | 按全量日程从头跑 120 步，保存后退出。检查 8 卡或多机各 rank 的梯度、跳步、NaN、吞吐和显存。 |
-| `SWE_MODE=full`（默认） | 从同一目录的最后完整检查点恢复模型、优化器、数据游标和 RNG，或从头开始。末步后在首节点评测原文和本地模板。 |
+| `SWE_MODE=full`（默认） | 从同一目录的最后完整检查点恢复模型、优化器、数据游标和 RNG，或从头开始。末步后在首节点评测训练模板。 |
 | `SWE_RUN_ID` | 可选的独立实验名。默认含结构、清单摘要、总卡数及种子。复现实验用新名，恢复时保持原名。 |
 | `SWE_EVAL=0` | 只训练。可用相同参数恢复已完成的作业并打开评分。 |
 
@@ -119,7 +119,7 @@ SWE_MODE=full
 
 - `hf_model/ailab_swe_r2/` 保存词表、JSON 工具模板、HF 配置和共轭表。工具返回按新版默认值 user_grouped 序列化。HF 导出设置 `split_special_tokens=true`，分隔符由原生 SentencePiece 识别，代码字符串中的字面量 `<s>` 不会成为文档分隔符。
 - `ml_data/ml_data__ailab_swe_r2/swe_pretrain_21mix/ready.json` 为全量发布标记。每个 part 包含小端 uint16 输入 ID、uint8 未移位角色标签和文档索引。按顺序连续读取，单条会话不会跨文件，训练行可以跨文件。索引中的 offset 是分片内 token 偏移。配套分片按 SHA-256 回读验收后才发布 ready.json。prefix_2b.json 仅供本机初选和复验。
-- `swe_dev_original/` 使用作者原文，以工具参数总 bits 除以 UTF-8 总字节数，作为跨词表对照。新 AILab 训练使用本地模板，原文本身存在模板分布差异。另看 `swe_dev_local/` 的同模板诊断。两份评测均覆盖 495 条，保留模型原本的 BOS 约定。两个分数不混排。
+- 只按训练对应的消息和工具调用格式计算 AgenticBPB。AILab 使用 `swe_dev_local/`，CopyTikTok 和公开权重使用 `swe_dev_original/`。固定相同的 495 条 Flash Dev 会话，工具参数总 bits 除以 6,968,299 个 UTF-8 字节。校验训练清单与 Dev 的模板、分词器、BOS、EOS。IndexedDataset 和 Packed 共用评测规则，LR 选择、层序与 WSD 比较均遵循本规则。
 - `swe_reference/` 固定上游参考、来源清单和许可证。数据处理代码用 `SWE_UPSTREAM` 读取作者版本。PFS 的 `ml_data__copytiktok_swe_r2` 也已全量发布。现有云上作业校验 AILab 的词表和发布哈希，仍按 AILab 的配置启动。
 
 训练时以目标 token 最后一个字节归类。0 至 8 类依次为普通上下文、系统、用户、思考、回答、调用外壳、新参数、已见参数、复制来源。第 9 类只作无效位置。MTP 和共轭目标只参与训练。评测按官方字符偏移生成独立工具参数掩码，使用半窗重叠、前一位置预测和 FP32 logsumexp，汇总总 bits 除以总参数字节。原始四组训练均为 AdamW 基座对照，未复刻作者全部优化器、按时间采样和权重平均策略。
@@ -134,8 +134,8 @@ SWE_MODE=full
 |---|---|
 | `swe_pretrain_21mix` | 已核验的 R2 训练流，含文档明细与九类标签。原作业从这里读取。 |
 | `swe_pretrain_21mix_indexed` | 新版训练集和训练期验证集，各字段都可直接用 Megatron IndexedDataset 打开。 |
-| `swe_dev_original` | 作者原始渲染的 495 条 Flash Dev，用于跨词表 AgenticBPB。 |
-| `swe_dev_local` | 同一批会话的本地模板版本，供原版训练期验证和同模板评分。 |
+| `swe_dev_original` | 作者原始渲染的 495 条 Flash Dev，供 CopyTikTok 和作者公开权重评分。 |
+| `swe_dev_local` | 同一批会话的训练渲染版本，供训练期验证和 AILab 的 AgenticBPB 评分。 |
 | `swe_reference` | 固定的上游模型、渲染和评分代码，附来源清单、许可证和校验信息。 |
 
 ### 如何对齐两个字段
@@ -186,7 +186,7 @@ python local_matrix.py "$EXPERIMENT_ROOT" --cache "$CACHE"
 
 这里的 `$PFS` 指挂载根目录，`$COMBINED` 是原版 21 路合并目录。上游快照下需带固定版本的 source_receipt.json，核验清单见 [reference_sha256.json](reference_sha256.json)。本轮还用 `audit_archive.py` 的 `--prior-census` 读取旧版全量异常清单，额外回放了所有已知非对象参数，检查顺序、内容和写入的 ID、未移位角色类别。
 
-审核通过后才使用 `local_matrix.py EXPERIMENT_ROOT`。本机队列在 `results/swe_pretrain/r2` 读取精度回执，按 0.4B 单种子、2B 双种子运行。每个 0.4B 组合先取 20 步预热和 100 步实测，按原日程的 120 步断点续训。训练结果和原文评分的目录由词表、结构、档位及种子分开命名。
+审核通过后才使用 `local_matrix.py EXPERIMENT_ROOT`。本机队列在 `results/swe_pretrain/r2` 读取精度回执，按 0.4B 单种子、2B 双种子运行。每个 0.4B 组合先取 20 步预热和 100 步实测，按原日程的 120 步断点续训。训练结果和同模板评分的目录由词表、结构、档位及种子分开命名。
 
 ## CopyTikTok 全量与会话配对
 
@@ -226,7 +226,7 @@ python audit_paired.py "$CACHE" "$out/paired_audit.json"
 python local_matrix.py "$EXPERIMENT_ROOT" --cache "$CACHE" --plan-only "$out/queue_preview.json"
 ```
 
-`audit_paired.py` 需要本机两种格式的训练前缀和验证集。已经生成 `plan.json` 的历史实验保持原预算，未启动的作业按上一步生成的会话预算运行。续训命令和原来相同，队列记录在 `matched_queue.json`。训练状态和全部原文 Dev 评分均已落盘的任务会跳过。只有同一词表、种子、步数及会话边界的两组结构才生成配对比较。
+`audit_paired.py` 需要本机两种格式的训练前缀和验证集。已经生成 `plan.json` 的历史实验保持原预算，未启动的作业按上一步生成的会话预算运行。续训命令和原来相同，队列记录在 `matched_queue.json`。训练状态和同模板 Dev 评分均已落盘的任务会跳过。只有同一词表、种子、步数及会话边界的两组结构才生成配对比较。
 
 ## R3 本机等会话复验
 
@@ -247,7 +247,7 @@ python r3_matrix.py "$EXPERIMENT_ROOT" --cache "$CACHE" --plan-only
 python -u r3_matrix.py "$EXPERIMENT_ROOT" --cache "$CACHE" >> "$v/matrix.log" 2>&1
 ```
 
-此队列使用既有 R2 的前缀、审核回执和历史终点。继续同一个训练检查点时保持 8 卡和原拓扑。由 WiseMLOps 的本机入口启动所有新训练。0.4B 全部完成后按两个主干的最佳点并集生成 `shortlist.json`，不足两个点时补平均 BPB 次优点。2B 使用种子 3668 和 3669，按原文 Dev 的仓库做配对统计。阶段报告为 `analysis_400m.json` 和 `analysis_2b.json`。阶段完成前保留现行全量训练设置。
+此队列使用既有 R2 的前缀、审核回执和历史终点。继续同一个训练检查点时保持 8 卡和原拓扑。由 WiseMLOps 的本机入口启动所有新训练。0.4B 全部完成后按两个主干的最佳点并集生成 `shortlist.json`，不足两个点时补平均 BPB 次优点。2B 使用种子 3668 和 3669，按同模板 Dev 的仓库做配对统计。阶段报告为 `analysis_400m.json` 和 `analysis_2b.json`。阶段完成前保留现行全量训练设置。
 
 首尾共享的 checkpoint 只有 `backbone.lm_head.weight`，模型按 recipe 中的输入倍率重新建立输入查表。无 MTP 保留共轭 CE 与角色权重。主线的 `muon-legacy` 只处理主干 block 内的线性层矩阵。所有词表参数、卷积核、归一化层、残差查询和训练期辅助头交给 AdamW。开跑共享与 Muon 阶段前分别执行 NPU 精度检查。出现不一致时查看对应 `logs/` 文件与 `status.json`。
 
@@ -261,4 +261,4 @@ python r3_stage5.py "$EXPERIMENT_ROOT" --cache "$CACHE"
 python -u r3_stage5.py "$EXPERIMENT_ROOT" --cache "$CACHE" --run >> "$v/logs/wsd.log" 2>&1
 ```
 
-两主干分别选 AILab 的 2B 双种子平均原文 BPB 最低的优化器及峰值。对照种子 3668，相同预算、独立词表、相同 MTP。先验证前 120 步及调度器状态，再从检查点继续。训练入口在当前进程使用 sr-49 固定步数曲线，避免原生 WSD 取整和首步偏移。独立记录 `analysis_wsd.json`，报告 WSD 减 cosine 的仓库配对差。当前不切换墙钟、动态批量或原作者分片优化器。
+两主干分别选 AILab 的 2B 双种子平均同模板 BPB 最低的优化器及峰值。对照种子 3668，相同预算、独立词表、相同 MTP。先验证前 120 步及调度器状态，再从检查点继续。训练入口在当前进程使用 sr-49 固定步数曲线，避免原生 WSD 取整和首步偏移。独立记录 `analysis_wsd.json`，报告 WSD 减 cosine 的仓库配对差。当前不切换墙钟、动态批量或原作者分片优化器。

@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from full_plan import check
+from matched_dev import training_view
 from r3_plan import read, score
 from r3_results import interval, load
 import local_matrix as base
@@ -31,10 +32,11 @@ def compare(folder, jobs):
         check(bpb is not None, "Missing Dev")
         path = folder / name
         timer = read(path / "timings.json")
-        results.append(dict(name=name, bpb=bpb, pattern=j["trial"]["pattern"],
+        results.append(dict(name=name, bpb=bpb, evaluation_view=training_view(j["kind"]),
+                            pattern=j["trial"]["pattern"],
                             throughput=timer["all_steps_tokens_s_npu"],
                             train_seconds=timer["reported_train_seconds"]))
-        dev.append(load(path / "original"))
+        dev.append(load(path / training_view(j["kind"])))
     return dict(results=results, cfcs_minus_control=interval(dev[1], dev[0]))
 
 

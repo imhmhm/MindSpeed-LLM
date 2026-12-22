@@ -13,6 +13,7 @@ from local_wave import get_checkpoint,run,evaluate,FRAMEWORK,HERE
 from stream_v2 import TAGS,digest
 from timings import summarize
 from paired_budget import budget
+from matched_dev import check_dev, training_view
 
 def dump(path,data):
     tmp=path.with_suffix('.tmp')
@@ -69,7 +70,9 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
         other=other/prefix_marker(other)
         assert data['session_order_sha256']==json.loads(other.read_text())['session_order_sha256']
     log=folder/'train.log'
-    dev=training.parent/'swe_dev_original'
+    view=training_view(kind)
+    dev=training.parent/('swe_dev_'+view)
+    check_dev(data, json.loads((dev/'ready.json').read_text()))
     env=dict(os.environ,SWE_DATA_FORMAT=a.data_format,SWE_ASSETS=str(cache),SWE_DATA=str(cache),SWE_DEV=str(training.parent/'swe_dev_local'),
              SWE_TOKENIZER=kind,SWE_ARM=arm,SWE_MANIFEST=marker,SWE_SAVE=str(save),SWE_REV='r2',
              SWE_ATTENTION='split',SWE_LOSS='swarm',MA_NUM_GPUS='8',OMP_NUM_THREADS='2',OPENBLAS_NUM_THREADS='1',
@@ -87,9 +90,9 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
         cmd+=['tokenizer-type=NullTokenizer','vocab-size=32767']
     plan=dict(name=name,tokenizer=kind,arm=arm,seed=seed,tokens=steps*262144,steps=steps,command=cmd,
               template_sha256=data['template_sha256'],tokenizer_sha256=data['tokenizer_sha256'],
-              dev_sha256=digest(dev/'ready.json'),manifest_sha256=digest(training/marker),
+              evaluation_view=view,dev_sha256=digest(dev/'ready.json'),manifest_sha256=digest(training/marker),
               code=subprocess.check_output(['git','rev-parse','HEAD'],cwd=FRAMEWORK,text=True).strip(),
-              source_hashes={n:digest(HERE/n) for n in ('train.py','models.py','objective.py','packed.py','score_dev.py','auxiliary.py')})
+              source_hashes={n:digest(HERE/n) for n in ('train.py','models.py','objective.py','packed.py','matched_dev.py','score_dev.py','auxiliary.py')})
     wsd = trial is not None and trial.get("scheduler") == "sr49_fixed"
     for key in ("SWE_PAIRED_PREFIX", "SWE_R3", "SWE_TIE", "SWE_MTP", "SWE_SR49_FIXED", "SWE_D2_PATTERN"):
         env.pop(key, None)
@@ -144,8 +147,14 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
                     raise ValueError("Refusing to change started run: " + key)
         if a.data_format=='indexed':
             assert prev['indexed_sha256']==plan['indexed_sha256']
-        for key in ('manifest_sha256','tokenizer_sha256','dev_sha256','steps','seed','arm'):
+        for key in ('manifest_sha256','template_sha256','tokenizer_sha256','steps','seed','arm'):
             assert prev[key]==plan[key],key
+        # Old AILab plans recorded the original Dev digest even when both views were scored.
+        if 'evaluation_view' not in prev and kind=='ailab':
+            if prev['dev_sha256'] != digest(training.parent/'swe_dev_original/ready.json'):
+                raise ValueError('Unrecognized legacy Dev receipt')
+        elif prev.get('evaluation_view', view)!=view or prev['dev_sha256']!=plan['dev_sha256']:
+            raise ValueError('Dev has changed')
     else:dump(receipt,plan)
     print('Arm',name,'positions',steps*262144,flush=True)
     final=get_checkpoint(save,steps)
@@ -168,10 +177,7 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
         raise ValueError(f'Invalid endpoint {name}')
     dump(folder/'timings.json',stats)
     env['SWE_DEV']=str(dev)
-    evaluate(arm,final,'original',env,folder,60502+index*2)
-    if kind=='ailab':
-        env['SWE_DEV']=str(training.parent/'swe_dev_local')
-        evaluate(arm,final,'local',env,folder,60502+index*2)
+    evaluate(arm,final,view,env,folder,60502+index*2)
     print('Complete',name,flush=True)
 
 if __name__=='__main__':
@@ -202,17 +208,17 @@ if __name__=='__main__':
     for name, job in queue["jobs"].items():
         # Do not rewrite completed runs or their paired scores.
         here=results/name
-        views = ("original", "local") if job["kind"] == "ailab" else ("original",)
+        view = training_view(job["kind"])
         if not ((here/"timings.json").is_file()
-                and all((here/v/"summary.json").is_file() for v in views)):
+                and (here/view/"summary.json").is_file()):
             run_arm(**job)
         if job["arm"] != "inkling":
             continue
         kind, tier, seed = job["kind"], job["tier"], job["seed"]
         left = f"{kind}_d2_{tier}_s{seed}"
-        out = results/f"{kind}_{tier}_s{seed}_paired.json"
+        out = results/f"{kind}_{tier}_s{seed}_{view}_paired.json"
         if queue["jobs"][left]["limit"] != job["limit"] or queue["jobs"][left]["steps"] != job["steps"]:
             print("Skipping unequal-budget architecture comparison", left, name, flush=True)
         elif not out.exists():
-            subprocess.run([sys.executable,str(HERE/'compare_scores.py'),str(results/left/'original'),
-                            str(here/'original'),str(out)],check=True)
+            subprocess.run([sys.executable,str(HERE/'compare_scores.py'),str(results/left/view),
+                            str(here/view),str(out)],check=True)

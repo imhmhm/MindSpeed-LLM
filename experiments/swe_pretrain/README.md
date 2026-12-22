@@ -8,7 +8,7 @@ Run `python experiments/swe_pretrain/r3_matrix.py "$ROOT"` from the framework ch
 
 ## Current 21-source release
 
-Use the [full-data MTP job and local reproduction instructions](FULL.md) for the December 17 experiment. It uses the updated AILab digit/CJK tokenizer and tool template and an original-format CopyTikTok control. The primary AgenticBPB uses the unmodified published evaluation texts. The older general80 experiment below remains reproducible as an independent baseline.
+Use the [full-data MTP job and local reproduction instructions](FULL.md) for the December 17 experiment. It uses the updated AILab digit/CJK tokenizer and tool template and an original-format CopyTikTok control. AgenticBPB always uses the training renderer. AILab evaluates local tool messages, while CopyTikTok and the published weights use the upstream text. Both cover the same 495 sessions and 6,968,299 argument bytes. Historical cross-template scores are excluded from all selections. The older general80 experiment below remains reproducible as an independent baseline.
 
 The paired Megatron IndexedDataset reader is available via `SWE_DATA_FORMAT=indexed`. It shares one sample plan across the text and category fields. See [conversion, checks and launch instructions](FULL.md).
 
