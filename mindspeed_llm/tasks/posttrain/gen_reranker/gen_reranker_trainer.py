@@ -222,6 +222,11 @@ class RerankerTrainer(BaseTrainer):
           all_groups               全部组(含混合组)里的同标签网页对
           all_groups_plus_pos_neg  再加教师与标签同向的正–负对(δ = t_正 − t_负 > eps,
                                    正例为高分网页); 教师并列或反序的正负对不交给教师
+        --reranker-teacher-group-gate(默认关)再叠论文式 11 的 E_g 组级门: 混合组里教师把
+        任一负例排到所有正例之上(max(t_负) > max(t_正), 只看有分的行)时整组退出蒸馏——
+        同标签对也不收, 该组只剩逐条项; 纯组无正负可比、一侧全缺分的组无法判定, 均不受门
+        影响。论文里构组前的 τ_neg 数据侧筛(式 7)已保证保留负例与正例间隔 > 1, 门恒不
+        触发; 这里作为代码侧对照臂补上, 监控项报被门跳过的混合组占比。
         缺教师分的序列不进任何对。单边铰链只约束先后与最小间隔, 不回归教师的绝对分。
         评估 / 测试流可以没有教师分流(dataset 侧只对训练流强制要求): 这种 split 的批不带
         teacher_scores, 教师项按 0 计、不报教师指标; 训练批不带教师分则报错。
@@ -292,6 +297,8 @@ class RerankerTrainer(BaseTrainer):
                              'teacher_scores; re-preprocess with --emit-labels '
                              '--emit-teacher-scores')
         t_on_batch = w_teacher > 0 and teacher_scores is not None
+        # E_g 组级门(式 11, 默认关): 只在教师项开着时才有意义
+        t_gate = t_on_batch and getattr(args, 'reranker_teacher_group_gate', False)
         if t_on_batch:
             if teacher_scores.shape != scores.shape:
                 raise ValueError(f'teacher_scores {tuple(teacher_scores.shape)} != batch rows '
@@ -316,6 +323,7 @@ class RerankerTrainer(BaseTrainer):
         teacher_hits = 0.0      # 教师对里铰链激活的对数(仅监控)
         n_teacher_pairs = 0
         n_mixed = 0
+        n_gated = 0       # E_g 组级门跳过的混合组数(仅监控)
         binary_hits = 0.0
         binary_count = 0.0
         start = 0
@@ -335,7 +343,23 @@ class RerankerTrainer(BaseTrainer):
                 with torch.no_grad():
                     binary_hits += float(((s_g > 0) == (y_g > 0.5)).sum())
                     binary_count += float(k)
-            if t_on_batch and (t_scope != 'pure_groups' or not pos or not neg):
+            gated = False
+            if t_gate and pos and neg:
+                # E_g 组级门: max 比较在量化整数刻度上与原始分同次序, 不必除回刻度;
+                # 触发条件 = 教师把任一负例排到所有正例之上(严格大于, 并列算过门)
+                t_p_max = t_n_max = None
+                for i in pos:
+                    t_v = t_q[r0 + i]
+                    if t_v != TEACHER_SCORE_MISSING and (t_p_max is None or t_v > t_p_max):
+                        t_p_max = t_v
+                for i in neg:
+                    t_v = t_q[r0 + i]
+                    if t_v != TEACHER_SCORE_MISSING and (t_n_max is None or t_v > t_n_max):
+                        t_n_max = t_v
+                if t_p_max is not None and t_n_max is not None and t_n_max > t_p_max:
+                    gated = True
+                    n_gated += 1
+            if t_on_batch and not gated and (t_scope != 'pure_groups' or not pos or not neg):
                 for a in range(k):
                     t_a = t_q[r0 + a]
                     if t_a == TEACHER_SCORE_MISSING:
@@ -455,7 +479,8 @@ class RerankerTrainer(BaseTrainer):
         # 求和再相除; 标量指标则是逐 micro-batch 取平均 —— micro-batch = 1 组时, 没有对的那
         # 一组会把"激活比例"稀释成 0, 所以不能报标量
         cnt_stat = torch.tensor([float(sum(active_terms)), teacher_hits, float(n_teacher_pairs),
-                                 float(len(sizes))], dtype=torch.float, device=scores.device)
+                                 float(len(sizes)), float(n_gated)], dtype=torch.float,
+                                device=scores.device)
         torch.distributed.all_reduce(cnt_stat, group=mpu.get_data_parallel_group())
         if loss_type in ('pointwise_batchhard', 'pointwise_softplus'):
             # 监控项: 逐条项 / 度量项 / 铰链激活的混合组占比
@@ -485,6 +510,9 @@ class RerankerTrainer(BaseTrainer):
                 [teacher_mean])[0]
             metrics['reranker teacher active'] = (cnt_stat[1], cnt_stat[2])
             metrics['reranker teacher pairs'] = (cnt_stat[2], cnt_stat[3])
+            if t_gate:
+                # 监控项(E_g 组级门): 被整组退出蒸馏的混合组数 / 混合组数
+                metrics['reranker teacher gated'] = (cnt_stat[4], acc_stat[1])
         return loss, metrics
 
     def forward_step(self, data_iterator, model):
