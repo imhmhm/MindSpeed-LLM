@@ -1,21 +1,38 @@
 # 22.8M SWE-PreTrain 全量作业
 
-## R3 云上 D2 系列，首尾共享、无 MTP
+## R3 云上 D2 系列，无 MTP
 
-WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，在所有节点挂载可写任务盘及只读预热盘 `warmup_huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B。脚本 1、2 和历史云上入口均默认使用 Turbo 任务目录。所有节点使用同一环境变量 `JOB_INDEX`，后续切换实验只改编号。
+WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，在所有节点挂载可写任务盘及只读预热盘 `warmup_huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B。脚本 1、2、3 和历史云上入口均默认使用 Turbo 任务目录。所有节点使用同一环境变量 `JOB_INDEX`，后续切换实验只改编号。
 
 | 环境变量 | 12 层模型代号 | 全局层 | 优化器 | 读取格式 | 实验脚本 |
 |---|---|---|---|---|---|
 | `JOB_INDEX=1` | `D2-CCFS-CFCSx2` | 3、6、10 | AdamW | IndexedDataset | `debug-mtp_swe-1.sh` |
 | `JOB_INDEX=2` | `D2-CSCFx3` | 4、8、12 | Muon + AdamW | IndexedDataset | `debug-mtp_swe-2.sh` |
+| `JOB_INDEX=3` | `D2-CSCFx3` | 4、8、12 | Muon + AdamW，输入词表免衰减 | IndexedDataset | `debug-mtp_swe-3.sh` |
 
 C 代表短卷积，F 代表全局注意力，S 代表 256 窗口注意力。Job 2 取 [LFM3 官方配置](https://huggingface.co/LiquidAI/LFM3-1.7B-Base/blob/main/config.json) 的中段 CSCF，重复三次。历史 `D2-CFCSx3` 的全局层在 2、6、10。内部 `d2` 仍为模型家族标识。历史检查点缺少 `model_code` 时按 `ablation.pattern` 识别，缺少层序字段时按 `D2-CCFS-CFCSx2` 识别。
 
-两个编号使用同一份 IndexedDataset、相同的路径和训练入口。编号决定层序、优化器、峰值学习率和检查点目录。Job 2 在保持词表、数据顺序、首尾共享、无 MTP 和余弦日程形状的前提下，检验新组合的整体收益。两个长文件名仍指向原 AdamW 配方，旧 Packed 任务从 `mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh` 恢复。新 Job 2 使用统一编号入口和独立检查点目录。
+三个编号使用同一份 IndexedDataset、相同的路径和训练入口。编号决定层序、优化器、峰值学习率和检查点目录。Job 2 在保持词表、数据顺序、首尾共享、无 MTP 和余弦日程形状的前提下，检验新组合的整体收益。两个长文件名仍指向原 AdamW 配方，旧 Packed 任务从 `mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh` 恢复。新 Job 2 使用统一编号入口和独立检查点目录。
+
+### Job 3 独立词表对照
+
+克隆 Job 2，在所有节点设置 `JOB_INDEX=3` 和 `SWE_MODE=full`。保留 Job 2 的代码入口、挂载、种子、训练会话顺序、32K 序列、CSCF × 3、无 MTP、余弦日程和 AILab 模板评分。Job 3 从头初始化，独立保存到 `swe22_r3_indexed_d2_cscfx3_untied_embwd0_nomtp_muon50_998d4f0b69d7_dp32_s3668`。不加载 Job 2 权重。
+
+| 参数 | 优化器 | WD | 参数量 |
+|---|---|---:|---:|
+| `backbone.embed.weight` | AdamW | 0 | 33,028,608 |
+| `backbone.lm_head.weight` | AdamW | 0.1 | 33,028,608 |
+| 48 个块内投影矩阵 | Muon | 0.1 | 22,757,376 |
+| 其余需衰减参数 | AdamW | 0.1 | 27,648 |
+| 归一化等一维参数 | AdamW | 0 | 13,568 |
+
+两张表独立初始化，输入表初始化标准差 0.02，直接查表，输入倍率 1.0。输出表初始化标准差为 1/√512。两表均使用 5e-3 → 5e-4，倍率 1。全局 WD 仍为 0.1，通过 Megatron 的 `no_wd_decay_cond` 将输入表加入原有免衰减名单。只在脚本 3 启用，脚本 1、2 保持原有分组。首个 120 步探针、恢复和终点检查会将两张表各自的 FP32 主权重转回 BF16，与模型权重逐项核对，防止两表同形而分错组。
+
+本组同时改变共享方式和输入表衰减，比较结果只代表组合效果。全量报告按第 74,767 步终点和两组相同的末段六点（含终点）分别比较。单独检验输入表衰减还需独立词表、两表 WD 均为 0.1 的对照。
 
 ### 挂载和数据路径
 
-两种编号和历史长文件名都遵循 `debug-mtp_pt-3.sh` 的挂载约定。各节点保持 `USE_OBS=0`、`copy_data_to_cache=false`。仅代码和训练时的 tokenizer 使用节点本地缓存。旧变量 `SWE_STAGE_CACHE` 不再控制云上训练数据。
+三个编号和历史长文件名都遵循 `debug-mtp_pt-3.sh` 的挂载约定。各节点保持 `USE_OBS=0`、`copy_data_to_cache=false`。仅代码和训练时的 tokenizer 使用节点本地缓存。旧变量 `SWE_STAGE_CACHE` 不再控制云上训练数据。
 
 | 变量或参数 | 路径和用途 |
 |---|---|
@@ -25,14 +42,14 @@ C 代表短卷积，F 代表全局注意力，S 代表 256 窗口注意力。Job
 | `mount_dataset_ml_data` | `$WARMUP_MTP_DATASET_HOME/ml_data`，读取发布清单、训练和验证分片、两套 Dev 和参考代码 |
 | `data-cache-path` | `$MTP_DATASET_HOME/megatron_data_cache`，传给 Megatron 和双字段 GPTDataset。SWE 的有序采样计划在内存中构建 |
 
-平台已预热 `ml_data__ailab_swe_r2` 和 `ml_data__copytiktok_swe_r2`。这两个编号都训练 AILab。两个编号均查验 `indexed.json`（SHA-256 前缀 `7a6f7ca2643e`）和 436 个训练与验证文件。训练前缀为 `swe_pretrain_21mix_indexed/part-000_text_document`。预检核对清单、文件大小、原生索引哈希、词表、模板、参考代码和 Dev。不会逐节点重读整库计算载荷哈希。预热清单不可见时默认重试 60 秒，`SWE_MOUNT_WAIT_SECONDS=0` 可立即诊断。请核对 `SWE source` 的预热盘路径和清单。不会回退到普通盘的数据副本。
+平台已预热 `ml_data__ailab_swe_r2` 和 `ml_data__copytiktok_swe_r2`。三个编号都训练 AILab，均查验 `indexed.json`（SHA-256 前缀 `7a6f7ca2643e`）和 436 个训练与验证文件。训练前缀为 `swe_pretrain_21mix_indexed/part-000_text_document`。预检核对清单、文件大小、原生索引哈希、词表、模板、参考代码和 Dev。不会逐节点重读整库计算载荷哈希。预热清单不可见时默认重试 60 秒，`SWE_MOUNT_WAIT_SECONDS=0` 可立即诊断。请核对 `SWE source` 的预热盘路径和清单。不会回退到普通盘的数据副本。
 
 ### Turbo 任务目录与检查点
 
 平台挂载 `huashan_zhh_wulan_turbo` 和 `warmup_huashan_zhh_wulan_pfs` 即可。脚本默认设置 `USE_OBS=0`，从预热盘读取训练、验证分片和参考代码，从 Turbo 读取词表和检查点。作业环境中手动设置的 `MTP_DATASET_HOME` 优先，克隆旧任务时请移除指向普通 PFS 的旧值。所有节点使用同一根目录，程序不会跨盘搜索或切换保存位置。
 
 ```bash
-JOB_INDEX=2
+JOB_INDEX=3
 SWE_MODE=full
 ```
 
@@ -66,17 +83,17 @@ SWE_MODE=full
 
 | 项目 | 新入口配置 |
 |---|---|
-| 模型 | D2 系列，12 层，宽度 512，FFN 680，64,509 行 AILab 词表。主干 22,798,592，单份词表 33,028,608，总计 55,827,200 个参数 |
-| 共享与损失 | 一个 lm_head 权重兼作输入，输入乘 0.45254834。关闭 +2、+3 MTP，保留角色权重、共轭 CE、dropout 和跨会话掩码 |
-| 优化器 | Job 1 全部使用 AdamW。Job 2 的 48 个块内投影使用 Megatron muon-legacy，动量 0.95、Nesterov、5 次 Newton–Schulz、匹配系数 0.2。共享词表、短卷积核和归一化等使用 AdamW，β=(0.9, 0.95)，WD 0.1，梯度裁剪 1.0，BF16，种子 3668 |
-| 学习率 | Job 1 从峰值 0.0012 降到 0.00012，Job 2 从峰值 0.005 降到 0.0005。均为 cosine，前 2% 预热 |
+| 模型 | D2 系列，12 层，宽度 512，FFN 680，64,509 行 AILab 词表。主干 22,798,592，单份词表 33,028,608，Job 1、2 共 55,827,200 个参数，Job 3 共 88,855,808 个参数 |
+| 共享与损失 | Job 1、2 的 lm_head 权重兼作输入，输入乘 0.45254834。Job 3 独立输入和输出，输入倍率 1。均关闭 +2、+3 MTP，保留角色权重、共轭 CE、dropout 和跨会话掩码 |
+| 优化器 | Job 1 全部使用 AdamW。Job 2、3 的 48 个块内投影使用 Megatron muon-legacy，动量 0.95、Nesterov、5 次 Newton–Schulz、匹配系数 0.2。词表、短卷积核和归一化等使用 AdamW，β=(0.9, 0.95)，全局 WD 0.1，梯度裁剪 1.0，BF16，种子 3668 |
+| 学习率 | Job 1 从峰值 0.0012 降到 0.00012，Job 2、3 从峰值 0.005 降到 0.0005。均为 cosine，前 2% 预热 |
 | 数据 | AILab SWE R2 全量，21 路、1,756,559 条会话、78,398,042,433 个 token，从预热盘只读映射 |
 | 32 卡 | 每卡一条 32,768 token 序列，DP32，GBS32，TP=PP=CP=1，每次更新 1,048,576 个位置，一遍 74,767 步 |
 | 检查点 | 120 步探针、每 1,908 步及终点。在挂载根下 `ckpt/mcore/` 写入。Job 1 使用 `swe22_r3_indexed_d2_tied_nomtp_adam12_998d4f0b69d7_dp32_s3668`，新 Job 2 使用 `swe22_r3_indexed_d2_cscfx3_tied_nomtp_muon50_998d4f0b69d7_dp32_s3668` |
 
 **操作与验收**
 
-1. 新作业默认 `SWE_MODE=full`。先按完整 74,767 步日程训练 120 步。各节点核验本机梯度记录，主节点检查跳步、NaN、MTP 关闭、共享表、模型权重、优化器分组与状态、RNG 和第 3,840 条样本的游标。在第 21–120 步计算每卡吞吐，在 `probe.json` 写出余下预计小时，打印 `SWE verified`。同一任务从第 121 步继续。首批样本不会重读，学习率不会重置。仅测速可设置 `SWE_MODE=probe` 后另用 full 恢复。
+1. 新作业默认 `SWE_MODE=full`。先按完整 74,767 步日程训练 120 步。各节点核验本机梯度记录，主节点检查跳步、NaN、MTP 关闭、词表共享和衰减设置、模型权重、优化器分组与状态、RNG 和第 3,840 条样本的游标。在第 21–120 步计算每卡吞吐，在 `probe.json` 写出余下预计小时，打印 `SWE verified`。同一任务从第 121 步继续。首批样本不会重读，学习率不会重置。仅测速可设置 `SWE_MODE=probe` 后另用 full 恢复。
 2. 仅预检可设 `SWE_MODE=preflight`。按平台变量 `MA_NUM_HOSTS` 与 `MA_NUM_GPUS` 推导卡数，核对两个挂载、训练清单和 WiseMLOps 参数。预检不启动 torchrun。
 3. 中断后用同一入口、拓扑、种子及运行标识恢复。已有完整终点时跳过训练。复跑独立实验时，`SWE_RUN_ID` 作为本入口目录后缀，不要同时写同一目录。训练完成后仅在首节点 8 卡评测 AILab 训练模板的 495 条会话，写入 `score_local/summary.json`。历史跨模板分数只留档。
 4. 32 卡纯训练小时约为 74,767 × 32,768 ÷ 每卡吞吐 ÷ 3,600。Job 1 探针为 44,880 tokens/s/NPU，约 15.16 小时。按本机 2B 两种优化器吞吐比估算，Job 2 约 41,600 tokens/s/NPU，对应 16.36 小时、523 卡时。以实际探针修订，写盘、评分及排队另计。

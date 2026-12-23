@@ -77,19 +77,20 @@ if [[ "$1" == */full_plan.py ]]; then
     echo '74767 1908 78398042433 998d4f0b69d7 {"kind":"ailab"}'
     exit
 fi
-echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$*" >> "$TRACE"
+echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$SWE_EMBED_NO_WD|$*" >> "$TRACE"
 """)
             stub.chmod(0o700)
             (root / "torchrun").symlink_to(stub)
             env = dict(os.environ, PATH=tmp+":"+os.environ["PATH"], TMPDIR=tmp, MTP_SOURCE=str(src),
                        MTP_CODE_DIR=str(root / "run"), MTP_DATASET_HOME=tmp, SWE_SEED="3668",
                        WARMUP_MTP_DATASET_HOME=tmp, MA_NUM_HOSTS="4", MA_NUM_GPUS="8", VC_TASK_INDEX="0",
-                       MA_TASK_NAME="test", MA_VJ_NAME="test", SWE_D2_PATTERN=CFCS, SWE_EVAL="1",
+                       MA_TASK_NAME="test", MA_VJ_NAME="test", SWE_D2_PATTERN=CFCS, SWE_EMBED_NO_WD="1", SWE_EVAL="1",
                        SWE_MODE="full", SWE_DATA_FORMAT="packed", SWE_RUN_ID="", TRACE=str(root / "trace"))
             paths = set()
             job1_flags = {}
             for index, pattern, opt, reader in [
-                ("1", "", "adam", "indexed"), ("2", CSCF, "muon-legacy", "indexed"), ("old", "", "adam", "packed")
+                ("1", "", "adam", "indexed"), ("2", CSCF, "muon-legacy", "indexed"),
+                ("3", CSCF, "muon-legacy", "indexed"), ("old", "", "adam", "packed")
             ]:
                 file = "mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh" if index == "old" else "job_launcher_swe.sh"
                 Path(env["TRACE"]).write_text("")
@@ -99,14 +100,16 @@ echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$*" >> "$TRAC
                 self.assertEqual(len(lines), 5)
                 first, collect, final, verify, score = lines
                 path = first.split("|")[0]
-                self.assertTrue(all(line.startswith(f"{path}|{pattern}|1|0|{reader}|") for line in lines))
+                tie, no_wd = ("0", "1") if index == "3" else ("1", "")
+                self.assertTrue(all(line.startswith(f"{path}|{pattern}|{tie}|0|{reader}|{no_wd}|") for line in lines))
                 paths.add(path)
                 for stage, phase in enumerate((first, final)):
-                    # Both numbered jobs must keep the same data, runtime and schedule settings.
-                    if index in ("1", "2"):
-                        cmd = phase.split("|", 5)[-1].split()
+                    # All numbered jobs must keep the same data, runtime and schedule settings.
+                    if index in ("1", "2", "3"):
+                        cmd = phase.split("|", 6)[-1].split()
+                        self.assertIn("untie-embeddings-and-output-weights=" + ("true" if index == "3" else "false"), cmd)
                         shared = [x for x in cmd if not x.startswith(
-                            ("optimizer=", "muon-legacy-", "lr=", "min-lr=", "preloaded_tokenizer_dir="))]
+                            ("optimizer=", "muon-legacy-", "lr=", "min-lr=", "preloaded_tokenizer_dir=", "untie-embeddings-and-output-weights="))]
                         if index == "1":
                             job1_flags[stage] = shared
                         else:
@@ -122,11 +125,12 @@ echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$*" >> "$TRAC
                         self.assertIn("data_prefixes_and_weights=[part-000.ids.u16] ", phase)
                     if pattern:
                         self.assertIn("muon-legacy-ns-steps=5", phase)
-                        self.assertIn("swe22_r3_indexed_d2_cscfx3_tied_nomtp_muon50_", path)
+                        layout = "untied_embwd0" if index == "3" else "tied"
+                        self.assertIn(f"swe22_r3_indexed_d2_cscfx3_{layout}_nomtp_muon50_", path)
                 self.assertIn("exit-interval=120", first)
                 self.assertIn("collect 120 32 74767 3668", collect)
                 self.assertNotIn("exit-interval", final)
                 self.assertIn("verify 74767 32 74767 3668", verify)
                 self.assertIn("swe_dev_local", score)
                 self.assertTrue(score.endswith("score_local"))
-            self.assertEqual(len(paths), 3)
+            self.assertEqual(len(paths), 4)

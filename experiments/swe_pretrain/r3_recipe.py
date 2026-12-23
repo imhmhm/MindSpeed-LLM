@@ -14,6 +14,13 @@ def scale_for(arm):
     return input_std * math.sqrt(512)
 
 
+def skip_decay_with_input_embedding(name, param):
+    """Keep Megatron's default exclusions and also exempt the untied input table."""
+    while name.startswith("module."):
+        name = name[7:]
+    return name == "backbone.embed.weight" or name.endswith(".bias") or param.ndim == 1
+
+
 def ablation(args):
     if os.environ.get("SWE_R3") != "1":
         return None
@@ -27,6 +34,10 @@ def ablation(args):
     if bool(args.untie_embeddings_and_output_weights) == tied:
         raise ValueError("Inconsistent WiseMLOps and model embedding settings")
     layout = {}
+    if os.environ.get("SWE_EMBED_NO_WD") == "1":
+        if tied or mtp or os.environ["SWE_ARM"] != "d2" or args.optimizer != "muon-legacy" or args.weight_decay != 0.1:
+            raise ValueError("Expected untied D2, no MTP, Muon + AdamW and head WD 0.1")
+        layout.update(embedding_wd=0.0, lm_head_wd=args.weight_decay)
     if "SWE_D2_PATTERN" in os.environ:
         if os.environ["SWE_ARM"] != "d2" or mtp:
             raise ValueError("Layer-order trial requires D2 without MTP")

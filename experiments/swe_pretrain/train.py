@@ -19,7 +19,7 @@ from packed import Packed
 from objective import role_weights, auxiliary_scale, conjugate_map, valid_categories
 from auxiliary import Horizon
 from d2_layout import DEFAULT, model_code
-from r3_recipe import ablation, matrix_names, muon_route, share
+from r3_recipe import ablation, matrix_names, muon_route, skip_decay_with_input_embedding, share
 
 
 def datasets(counts):
@@ -249,4 +249,7 @@ if __name__ == "__main__":
         if os.environ.get("SWE_R3") != "1":
             raise ValueError("The sr-49 scheduler is restricted to the R3 follow-up")
         install()
-    pretrain(datasets, provider, ModelType.encoder_or_decoder, step)
+    skip_decay = skip_decay_with_input_embedding if os.environ.get("SWE_EMBED_NO_WD") == "1" else None
+    if skip_decay and os.environ.get("SWE_R3") != "1":
+        raise ValueError("Input embedding decay override requires an R3 recipe")
+    pretrain(datasets, provider, ModelType.encoder_or_decoder, step, no_wd_decay_cond=skip_decay)

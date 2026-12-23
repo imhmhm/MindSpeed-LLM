@@ -334,7 +334,7 @@ def get_profiler():
     return prof
 
 
-def build_train_args(*input_args):
+def build_train_args(*input_args, no_wd_decay_cond=None):
     args, timers, train_valid_test_dataset_provider, model_provider, model_type, forward_step_func, process_non_loss_data_func, app_metrics = input_args
 
     from megatron.training.training import setup_model_and_optimizer
@@ -351,6 +351,7 @@ def build_train_args(*input_args):
         # pylint: disable=unexpected-keyword-arg
         model, optimizer, opt_param_scheduler = setup_model_and_optimizer(
             model_provider, model_type,
+            no_wd_decay_cond=no_wd_decay_cond,
             lr_mult=args.lu_lora_lr_ratio,
             scale_lr_cond=lambda name, _: 'lora_B' in name if args.lu_lora_lr_ratio != 1.0 else None
         )
@@ -360,7 +361,7 @@ def build_train_args(*input_args):
     else:
         model_provider_func = get_model_provider_func(args, model_provider)
         model, optimizer, opt_param_scheduler = setup_model_and_optimizer(
-            model_provider_func, model_type)
+            model_provider_func, model_type, no_wd_decay_cond=no_wd_decay_cond)
     timers('model-and-optimizer-setup').stop()
     print_datetime('after model, optimizer, and learning rate '
                    'scheduler are built')
@@ -437,7 +438,8 @@ def pretrain(train_valid_test_dataset_provider,  # pylint: disable=dangerous-def
              forward_step_func,
              process_non_loss_data_func=None,
              extra_args_provider=None,
-             args_defaults={}):
+             args_defaults={},
+             no_wd_decay_cond=None):
     """Main training program.
 
     This function will run the followings in the order provided:
@@ -465,6 +467,7 @@ def pretrain(train_valid_test_dataset_provider,  # pylint: disable=dangerous-def
             to it. It is used for programs to add their own arguments.
         args_defaults: a dictionary from argument-name to argument-value. It
             to set already parse arguments.
+        no_wd_decay_cond: optional Megatron predicate (name, param) for skipping weight decay.
     """
 
     # Initalize and get arguments, timers, and Tensorboard writer.
@@ -506,7 +509,7 @@ def pretrain(train_valid_test_dataset_provider,  # pylint: disable=dangerous-def
     train_args, test_data_iterator_list = build_train_args(args, timers, train_valid_test_dataset_provider,
                                                            model_provider,
                                                            model_type, forward_step_func, process_non_loss_data_func,
-                                                           app_metrics)
+                                                           app_metrics, no_wd_decay_cond=no_wd_decay_cond)
     forward_step_func, model, optimizer, opt_param_scheduler, train_data_iterator, valid_data_iterator, process_non_loss_data_func, config = train_args
     test_data_iterator = test_data_iterator_list[0]
     one_logger = get_one_logger()

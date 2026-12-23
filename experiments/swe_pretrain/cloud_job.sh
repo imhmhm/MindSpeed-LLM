@@ -3,7 +3,7 @@
 swe_prepare() {
     profile=$1
     local recipe=d2_tied_nomtp_adam12
-    unset SWE_R3 SWE_TIE SWE_MTP SWE_PAIRED_PREFIX SWE_SR49_FIXED SWE_STAGE_CACHE SWE_D2_PATTERN
+    unset SWE_R3 SWE_TIE SWE_MTP SWE_PAIRED_PREFIX SWE_SR49_FIXED SWE_STAGE_CACHE SWE_D2_PATTERN SWE_EMBED_NO_WD
     export SWE_TOKENIZER=ailab SWE_REV=r2 SWE_MANIFEST=ready.json
     export SWE_LOSS=swarm SWE_ATTENTION=split TASK_QUEUE_ENABLE=2 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
@@ -32,9 +32,13 @@ swe_prepare() {
         export SWE_R3=1 SWE_TIE=1 SWE_MTP=0
         case "${2:-adam}" in
             adam) ;;
-            cscf_muon)
+            cscf_muon|cscf_muon_untied_embwd0)
                 export SWE_D2_PATTERN=cscfcscfcscf
                 recipe=d2_cscfx3_tied_nomtp_muon50
+                if [[ $2 == cscf_muon_untied_embwd0 ]]; then
+                    export SWE_TIE=0 SWE_EMBED_NO_WD=1
+                    recipe=d2_cscfx3_untied_embwd0_nomtp_muon50
+                fi
                 ;;
             *) exit 2 ;;
         esac

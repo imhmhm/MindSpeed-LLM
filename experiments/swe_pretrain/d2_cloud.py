@@ -1,4 +1,4 @@
-"""Validate the WiseMLOps d2 tied/no-MTP recipe and its actual DP probe."""
+"""Validate the WiseMLOps D2 no-MTP recipe and its actual DP probe."""
 
 from collections import Counter
 import json
@@ -15,13 +15,23 @@ from full_plan import check
 
 TOKENS = 78_398_042_433
 PARAMETERS = 55_827_200
+VOCAB_SHAPE = (64509, 512)
+VOCAB_PARAMS = math.prod(VOCAB_SHAPE)
 LENGTH = 32768
 
 
 def cloud_recipe():
     pattern = os.environ.get("SWE_D2_PATTERN", DEFAULT)
     check(pattern in (DEFAULT, CSCF), "Unrecognized cloud D2 layout")
+    if not tied_vocab():
+        check(pattern == CSCF, "Untied cloud recipe requires CSCF")
     return pattern, "muon-legacy" if pattern == CSCF else "adam"
+
+
+def tied_vocab():
+    policy = os.environ["SWE_TIE"], os.environ.get("SWE_EMBED_NO_WD", "0")
+    check(policy in (("1", "0"), ("0", "1")), "Unexpected vocabulary decay policy")
+    return policy[0] == "1"
 
 
 def lr_bounds(optimizer):
@@ -48,9 +58,10 @@ def render(argv):
     limit = prefix()
     pattern, optimizer = cloud_recipe()
     if optimizer == "muon-legacy":
+        vocab = "tied" if tied_vocab() else "untied_embwd0"
         check(os.environ["SWE_DATA_FORMAT"] == "indexed"
-              and Path(os.environ["SWE_SAVE"]).name.startswith("swe22_r3_indexed_d2_cscfx3_tied_nomtp_muon50_"),
-              "Wrong Job 2 reader or checkpoint namespace")
+              and Path(os.environ["SWE_SAVE"]).name.startswith(f"swe22_r3_indexed_d2_cscfx3_{vocab}_nomtp_muon50_"),
+              "Wrong Muon reader or checkpoint namespace")
     probe_end = int(os.environ.get("SWE_PROBE_END", "120"))
     for probe in (True, False):
         options = argv[2:] + ([f"exit-interval={probe_end}", f"save-interval={probe_end}"] if probe else [])
@@ -132,6 +143,7 @@ def render(argv):
         settings = ablation(
             SimpleNamespace(
                 optimizer=get("optimizer"),
+                weight_decay=float(get("weight-decay")),
                 muon_legacy_matched_adamw_rms=required.get("muon-legacy-matched-adamw-rms"),
                 lr_decay_style=get("lr-decay-style"),
                 untie_embeddings_and_output_weights="--untie-embeddings-and-output-weights" in flags,
@@ -139,12 +151,12 @@ def render(argv):
             )
         )
         check(
-            settings["tied"]
+            settings["tied"] == tied_vocab()
             and not settings["mtp"]
             and settings["optimizer"] == optimizer
             and settings.get("pattern", DEFAULT) == pattern
             and settings["scheduler"] == "cosine"
-            and settings["input_scale"] == 0.02 * math.sqrt(512),
+            and settings["input_scale"] == (0.02 * math.sqrt(512) if tied_vocab() else 1.0),
             "Wrong R3 profile",
         )
         print(
@@ -219,8 +231,30 @@ def probe_stats(log, world, horizon, end=120):
     )
 
 
-def check_muon_state(opt, model, step):
-    """Check the 48 block matrices, shared vocabulary, filters and norms from a real save."""
+def check_untied_decay(optimizer, model):
+    """Disambiguate the two equal-shaped vocabulary tables by their actual FP32 master weights."""
+    import torch
+
+    groups = optimizer["optimizer"]["param_groups"]
+    masters = optimizer["fp32_from_fp16_params"]
+    check(len(groups) == len(masters), "Missing FP32 parameter groups")
+    expected = {0.0: "backbone.embed.weight", 0.1: "backbone.lm_head.weight"}
+    for group, params in zip(groups, masters):
+        check(len(params) == len(group["params"]), "Incomplete FP32 parameters")
+        wd = group["weight_decay"]
+        check(wd == 0.1 * group["wd_mult"] and group["lr_mult"] == 1.0, "Bad WD or LR multiplier")
+        for param in params:
+            if tuple(param.shape) == VOCAB_SHAPE:
+                check(not group.get("use_muon") and wd in expected, "Unexpected vocabulary group")
+                name = expected.pop(wd)
+                check(torch.equal(param.bfloat16(), model[name]), f"Wrong decay group for {name}")
+            else:
+                check(wd == (0.0 if param.ndim == 1 else 0.1), "Unexpected non-vocabulary WD")
+    check(not expected, "Missing vocabulary optimizer weights")
+
+
+def check_muon_state(opt, model, step, *, tied=True):
+    """Check the 48 block matrices, vocabulary, filters and norms from a real save."""
     import torch
 
     shapes = {False: Counter(), True: Counter()}
@@ -230,8 +264,8 @@ def check_muon_state(opt, model, step):
             shapes[projection][tuple(p.shape)] += 1
     check(sum(shapes[True].values()) == 48
           and sum(math.prod(shape) * n for shape, n in shapes[True].items()) == 22_757_376
-          and sum(math.prod(shape) * n for shape, n in shapes[False].items()) == 33_069_824,
-          "Unexpected tied D2 parameter split")
+          and sum(math.prod(shape) * n for shape, n in shapes[False].items()) == 33_069_824 + (0 if tied else VOCAB_PARAMS),
+          "Unexpected D2 parameter split")
     seen = set()
     for group in opt["param_groups"]:
         muon = group.get("use_muon", False)
@@ -290,7 +324,7 @@ def validate_state(obj, recipe, step, world, horizon, seed):
     )
     check(
         recipe["ablation"] == ablation(a)
-        and recipe["ablation"]["tied"]
+        and recipe["ablation"]["tied"] == tied_vocab()
         and not recipe["ablation"]["mtp"]
         and recipe["arm"] == "d2"
         and recipe.get("model_code", model_code("d2", pattern)) == model_code("d2", pattern)
@@ -301,10 +335,10 @@ def validate_state(obj, recipe, step, world, horizon, seed):
     )
     model = obj["model"]
     check(
-        "backbone.embed.weight" not in model
-        and tuple(model["backbone.lm_head.weight"].shape) == (64509, 512)
+        ("backbone.embed.weight" not in model) == tied_vocab()
+        and tuple(model["backbone.lm_head.weight"].shape) == VOCAB_SHAPE
         and not any(name.startswith("horizons.") for name in model),
-        "Unshared vocabulary or MTP in checkpoint",
+        "Wrong vocabulary sharing or MTP in checkpoint",
     )
     check(
         all(torch.isfinite(t).all() for t in model.values() if torch.is_tensor(t)), "Non-finite parameter"
@@ -319,7 +353,12 @@ def validate_state(obj, recipe, step, world, horizon, seed):
             check((f"backbone.layers.{i}.taps" in model) == (kind == "c")
                   and (f"backbone.layers.{i}.ktaps" in model) == (kind != "c"),
                   "Wrong D2 checkpoint layout")
-        check_muon_state(opt, model, step)
+        if not tied_vocab():
+            check(tuple(model["backbone.embed.weight"].shape) == VOCAB_SHAPE
+                  and model["backbone.embed.weight"].data_ptr() != model["backbone.lm_head.weight"].data_ptr(),
+                  "Expected separate embedding and output weights")
+            check_untied_decay(obj["optimizer"], model)
+        check_muon_state(opt, model, step, tied=tied_vocab())
         return
     states = opt["state"]
     for key in ("exp_avg", "exp_avg_sq"):
@@ -361,8 +400,11 @@ def verify(step, world, horizon, seed, *, legacy=False):
     obj = torch.load(path, weights_only=False, map_location="cpu", mmap=True)
     validate_state(obj, json.loads((save / "recipe.json").read_text()), step, world, horizon, seed)
     pattern, optimizer = cloud_recipe()
-    report = dict(step=step, world=world, horizon=horizon, seed=seed, parameters=PARAMETERS, verified=True,
+    report = dict(step=step, world=world, horizon=horizon, seed=seed, verified=True,
+                  parameters=PARAMETERS if tied_vocab() else PARAMETERS + VOCAB_PARAMS,
                   model_code=model_code("d2", pattern), optimizer=optimizer, lr=obj["args"].lr)
+    if not tied_vocab():
+        report.update(tied=False, embedding_wd=0.0, lm_head_wd=0.1)
     if legacy:
         log = (save / "probe.log").read_text(errors="replace")
         check(
