@@ -15,7 +15,13 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from matched_dev import check_dev, training_view
+from matched_dev import PUBLISHED, check_dev, training_view
+
+TAGS = {"ailab": "ailab_swe_r2", "copy": "copytiktok_swe_r2"}
+COPY_INDEXED_SHA256 = "4db412a474ec981d059884d3bc923d086c8aaa60555e2d18176cd673ef14dd6a"
+COPY_SOURCE_SHA256 = "372fb8b28cb65e2166fa81ae859ed5bb812e331e419ee36ca58f7e978c302879"
+COPY_DEV_SHA256 = "ccf4e798ef9c3676da07937bb8eb6e1049fc288809e66b369b593964336574f6"
+COPY_TOKENS = 62_884_999_458
 
 TRANSIENT_ERRORS = (errno.ENOENT, errno.ESTALE, errno.EAGAIN, errno.ETIMEDOUT)
 
@@ -103,7 +109,7 @@ def read_release(home, release, wait_seconds, mount_name="MTP_DATASET_HOME"):
     return data, sha
 
 
-def read_tokenizer_files(home, hashes, wait_seconds, mirror_home):
+def read_tokenizer_files(home, hashes, wait_seconds, mirror_home, tag):
     """Read one complete release. Never merge partial directories or bypass a bad digest."""
     roots = [home]
     if mirror_home is not None and mirror_home != home:
@@ -114,7 +120,7 @@ def read_tokenizer_files(home, hashes, wait_seconds, mirror_home):
     warned = set()
     while True:
         for root in roots:
-            source = root / "hf_model/ailab_swe_r2"
+            source = root / "hf_model" / tag
             files = {}
             try:
                 for name, expected in hashes.items():
@@ -134,7 +140,7 @@ def read_tokenizer_files(home, hashes, wait_seconds, mirror_home):
         left = deadline - time.monotonic()
         if left <= 0:
             raise RuntimeError(
-                f"{detail}. No complete hf_model/ailab_swe_r2 release under {list(map(str, roots))}. "
+                f"{detail}. No complete hf_model/{tag} release under {list(map(str, roots))}. "
                 "Check the task and Turbo mounts on this worker."
             ) from error
         time.sleep(min(3, left))
@@ -142,11 +148,17 @@ def read_tokenizer_files(home, hashes, wait_seconds, mirror_home):
 
 def prepare_tokenizer(home, manifest, wait_seconds, destination=None, mirror_home=None):
     """Pin the complete HF release, including the Python modules loaded by AutoTokenizer."""
-    hashes = json.loads(Path(__file__).with_name("tokenizer_sha256.json").read_text())
-    check(hashes["tokenizer.model"] == manifest["tokenizer_sha256"], "Tokenizer mismatch")
-    check(hashes["chat_template.jinja"] == manifest["template_sha256"], "Template mismatch")
+    kind = manifest.get("kind", "ailab")
+    if kind == "copy":
+        hashes = json.loads(Path(__file__).with_name("copy_tokenizer_sha256.json").read_text())
+        check(all(manifest[k] == v for k, v in PUBLISHED.items())
+              and hashes["tokenizer.json"] == manifest["tokenizer_sha256"], "Wrong CopyTikTok release")
+    else:
+        hashes = json.loads(Path(__file__).with_name("tokenizer_sha256.json").read_text())
+        check(hashes["tokenizer.model"] == manifest["tokenizer_sha256"], "Tokenizer mismatch")
+        check(hashes["chat_template.jinja"] == manifest["template_sha256"], "Template mismatch")
     start = time.monotonic()
-    source, files = read_tokenizer_files(home, hashes, wait_seconds, mirror_home)
+    source, files = read_tokenizer_files(home, hashes, wait_seconds, mirror_home, TAGS[kind])
     if destination is not None:
         # The caller owns a fresh, private directory. Never merge with an old HF cache.
         destination.mkdir()
@@ -195,9 +207,11 @@ def check_task_storage(home, wait_seconds=0):
 
 
 def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wait=0, warmup_home=None,
-            tokenizer_cache=None, tokenizer_mirror_home=None):
+            tokenizer_cache=None, tokenizer_mirror_home=None, kind="ailab"):
     check(warmup_home is None or cache is None, "Warmup data must be read in place")
-    tag = "ailab_swe_r2"
+    check(kind in TAGS and (kind != "copy" or indexed), "CopyTikTok cloud jobs require IndexedDataset")
+    tag = TAGS[kind]
+    index_hash = COPY_INDEXED_SHA256 if kind == "copy" else INDEXED_SHA256
     data_home = warmup_home if warmup_home is not None else home
     source = data_home / "ml_data" / ("ml_data__" + tag)
     train = source / ("swe_pretrain_21mix_indexed" if indexed else "swe_pretrain_21mix")
@@ -207,7 +221,7 @@ def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wai
     info = json.loads(raw)
     if indexed:
         check(
-            info["format"] == "megatron-swe-v1" and release_sha == INDEXED_SHA256,
+            info["format"] == "megatron-swe-v1" and release_sha == index_hash,
             "Wrong indexed release",
         )
         m = info["train"]
@@ -216,10 +230,11 @@ def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wai
         m = info
         manifest_hash = release_sha
     check(
-        manifest_hash == "998d4f0b69d79b9001d81c97fd448fb22138c562eefbf7f22533335cc1699043",
+        manifest_hash == (COPY_SOURCE_SHA256 if kind == "copy" else
+                          "998d4f0b69d79b9001d81c97fd448fb22138c562eefbf7f22533335cc1699043"),
         "The release differs from the audited 21-source R2 epoch",
     )
-    check(m["kind"] == "ailab" and m["docs"] == 1756559 and not m["rejected"], "Incomplete or wrong corpus")
+    check(m["kind"] == kind and m["docs"] == 1756559 and not m["rejected"], "Incomplete or wrong corpus")
     check(
         len(m["parts"]) == 108 and sum(m["body_categories"]) + m["docs"] == m["tokens"],
         "Unaccounted training positions",
@@ -232,20 +247,30 @@ def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wai
     )
     prepare_tokenizer(home, m, mount_wait, tokenizer_cache, tokenizer_mirror_home)
     reference = json.loads(Path(__file__).with_name("reference_sha256.json").read_text())
+    reference_root = (home if kind == "copy" else source) / "swe_reference"
     for name, expected in reference.items():
-        check(digest(source / "swe_reference" / name) == expected, "Wrong reference file " + name)
+        check(digest(reference_root / name) == expected, "Wrong reference file " + name)
     files = []
     sub = source / ("swe_dev_" + training_view(m["kind"]))
-    d = json.loads((sub / "ready.json").read_text())
+    dev_raw = (sub / "ready.json").read_bytes()
+    if kind == "copy":
+        check(m["tokens"] == COPY_TOKENS and hashlib.sha256(dev_raw).hexdigest() == COPY_DEV_SHA256,
+              "Wrong CopyTikTok epoch or original Dev")
+    d = json.loads(dev_raw)
     check_dev(m, d)
     check(set(d["streams_sha256"]) == {"ids.u16", "cats.u8", "docs.jsonl"}, "Incomplete Dev split")
     for name, sha in d["streams_sha256"].items():
         check(digest(sub / name) == sha, "Invalid Dev file " + name)
     if indexed:
-        check(
-            info["validation"] == d,
-            "Indexed validation does not match local Dev",
-        )
+        # The indexed validation loss uses all training roles and EOS. AgenticBPB
+        # separately consumes the original scoring stream (tool arguments only).
+        valid = info["validation"]
+        if kind == "copy":
+            check(valid["view"] == "local" and valid["tokens"] == d["tokens"] + d["docs"]
+                  and all(valid[k] == d[k] for k in (*PUBLISHED, "docs", "args_bytes", "calls", "source_sha256")),
+                  "Wrong CopyTikTok validation split")
+        else:
+            check(valid == d, "Indexed validation does not match local Dev")
         check(len(info["parts"]) == len(m["parts"]), "Missing indexed shards")
         for item in [*info["parts"], info["valid"]]:
             for file, meta in item["files"].items():
@@ -259,7 +284,7 @@ def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wai
             files.append((train / file, part["tokens"] * width, part["files"][file]))
 
     if cache:
-        dest = cache / "ml_data__ailab_swe_r2" / train.name
+        dest = cache / ("ml_data__" + tag) / train.name
         dest.mkdir(exist_ok=True, parents=True)
         started = time.monotonic()
         total = sum(size for _, size, _ in files)
@@ -292,7 +317,7 @@ def prepare(home, world, cache=None, indexed=False, emit_prefix=False, mount_wai
             release,
             dest / release.name,
             release.stat().st_size,
-            INDEXED_SHA256 if indexed else manifest_hash,
+            index_hash if indexed else manifest_hash,
         )
     check(world > 0 and world <= 128, "Unsupported DP size")
     batch = world * 32768
@@ -319,6 +344,7 @@ if __name__ == "__main__":
     storage.add_argument("--stage", type=Path)
     storage.add_argument("--warmup-home", type=Path)
     p.add_argument("--indexed", action="store_true")
+    p.add_argument("--kind", choices=TAGS, default="ailab")
     p.add_argument("--emit-prefix", action="store_true")
     p.add_argument("--mount-wait", type=int, default=0)
     p.add_argument("--tokenizer-cache", type=Path)
@@ -326,7 +352,7 @@ if __name__ == "__main__":
     p.add_argument("--check-task-storage", action="store_true")
     a = p.parse_args()
     plan = prepare(a.home, a.world, a.stage, a.indexed, a.emit_prefix, a.mount_wait, a.warmup_home,
-                   a.tokenizer_cache, a.tokenizer_mirror_home)
+                   a.tokenizer_cache, a.tokenizer_mirror_home, a.kind)
     if a.check_task_storage:
         check_task_storage(a.home, a.mount_wait)
     print(json.dumps(plan), file=sys.stderr, flush=True)

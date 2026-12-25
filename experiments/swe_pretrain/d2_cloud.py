@@ -11,18 +11,22 @@ import time
 from types import SimpleNamespace
 
 from d2_layout import CSCF, DEFAULT, model_code
-from full_plan import check
+from full_plan import COPY_TOKENS, TAGS, check
+from matched_dev import PUBLISHED, training_view
 
-TOKENS = 78_398_042_433
-PARAMETERS = 55_827_200
-VOCAB_SHAPE = (64509, 512)
+KIND = os.environ.get("SWE_TOKENIZER", "ailab")
+COPY = KIND == "copy"
+TOKENS = COPY_TOKENS if COPY else 78_398_042_433
+VOCAB_SHAPE = (32768 if COPY else 64509, 512)
 VOCAB_PARAMS = math.prod(VOCAB_SHAPE)
+PARAMETERS = 22_798_592 + VOCAB_PARAMS
 LENGTH = 32768
 
 
 def cloud_recipe():
     pattern = os.environ.get("SWE_D2_PATTERN", DEFAULT)
     check(pattern in (DEFAULT, CSCF), "Unrecognized cloud D2 layout")
+    check(not COPY or not tied_vocab(), "CopyTikTok cloud recipe requires independent tables")
     if not tied_vocab():
         check(pattern == CSCF, "Untied cloud recipe requires CSCF")
     return pattern, "muon-legacy" if pattern == CSCF else "adam"
@@ -41,8 +45,8 @@ def lr_bounds(optimizer):
 def prefix():
     limit = json.loads(os.environ["SWE_PAIRED_PREFIX"])
     check(
-        limit["kind"] == "ailab" and limit["docs"] == 1756559 and limit["tokens"] == TOKENS,
-        "Expected the entire AILab release",
+        limit["kind"] == KIND and limit["docs"] == 1756559 and limit["tokens"] == TOKENS,
+        "Expected the entire selected SWE release",
     )
     return limit
 
@@ -59,8 +63,9 @@ def render(argv):
     pattern, optimizer = cloud_recipe()
     if optimizer == "muon-legacy":
         vocab = "tied" if tied_vocab() else "untied_embwd0"
+        suffix = "_copy" if COPY else ""
         check(os.environ["SWE_DATA_FORMAT"] == "indexed"
-              and Path(os.environ["SWE_SAVE"]).name.startswith(f"swe22_r3_indexed_d2_cscfx3_{vocab}_nomtp_muon50_"),
+              and Path(os.environ["SWE_SAVE"]).name.startswith(f"swe22_r3_indexed_d2_cscfx3_{vocab}_nomtp_muon50{suffix}_"),
               "Wrong Muon reader or checkpoint namespace")
     probe_end = int(os.environ.get("SWE_PROBE_END", "120"))
     for probe in (True, False):
@@ -93,8 +98,8 @@ def render(argv):
             and "--preloaded_tokenizer_dir" not in flags
             and Path(get("data-cache-path")) == task / "megatron_data_cache"
             and Path(cfg.save).parent == task / "ckpt/mcore"
-            and Path(os.environ["SWE_DEV"]) == data / "swe_dev_local"
-            and Path(os.environ["SWE_UPSTREAM"]) == data / "swe_reference"
+            and Path(os.environ["SWE_DEV"]) == data / ("swe_dev_" + training_view(KIND))
+            and Path(os.environ["SWE_UPSTREAM"]) == (task if COPY else data) / "swe_reference"
             and path.parent == data / ("swe_pretrain_21mix_indexed" if indexed else "swe_pretrain_21mix"),
             "Wrong warmup, cache, checkpoint or logging configuration",
         )
@@ -105,11 +110,15 @@ def render(argv):
             check(path.name == "part-000.ids.u16" and path.is_file(), "Incorrect Packed training path")
         check(
             cfg.entry == "experiments/swe_pretrain/train.py"
-            and cfg.model_name == cfg.tokenizer_tag == "ailab_swe_r2"
+            and cfg.model_name == cfg.tokenizer_tag == TAGS[KIND]
             and os.environ["SWE_ARM"] == "d2"
             and os.environ["SWE_MANIFEST"] == "ready.json",
             "Wrong model or data",
         )
+        if COPY:
+            # NullTokenizer adds one reserved row. The actual corpus IDs are already encoded.
+            check(get("tokenizer-type") == "NullTokenizer" and int(get("vocab-size")) + 1 == VOCAB_SHAPE[0],
+                  "Wrong CopyTikTok vocabulary")
         required = {
             "train-iters": steps,
             "global-batch-size": world,
@@ -264,7 +273,7 @@ def check_muon_state(opt, model, step, *, tied=True):
             shapes[projection][tuple(p.shape)] += 1
     check(sum(shapes[True].values()) == 48
           and sum(math.prod(shape) * n for shape, n in shapes[True].items()) == 22_757_376
-          and sum(math.prod(shape) * n for shape, n in shapes[False].items()) == 33_069_824 + (0 if tied else VOCAB_PARAMS),
+          and sum(math.prod(shape) * n for shape, n in shapes[False].items()) == 41_216 + VOCAB_PARAMS * (1 if tied else 2),
           "Unexpected D2 parameter split")
     seen = set()
     for group in opt["param_groups"]:
@@ -333,6 +342,10 @@ def validate_state(obj, recipe, step, world, horizon, seed):
         and recipe["objective"] == "swarm",
         "Wrong recipe or input stream",
     )
+    if COPY:
+        check(all(recipe["train"][k] == v for k, v in PUBLISHED.items())
+              and a.tokenizer_type == "NullTokenizer" and a.padded_vocab_size == VOCAB_SHAPE[0],
+              "Wrong CopyTikTok tokenizer or model size")
     model = obj["model"]
     check(
         ("backbone.embed.weight" not in model) == tied_vocab()

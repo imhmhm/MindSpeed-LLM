@@ -4,13 +4,23 @@ swe_prepare() {
     profile=$1
     local recipe=d2_tied_nomtp_adam12
     unset SWE_R3 SWE_TIE SWE_MTP SWE_PAIRED_PREFIX SWE_SR49_FIXED SWE_STAGE_CACHE SWE_D2_PATTERN SWE_EMBED_NO_WD
-    export SWE_TOKENIZER=ailab SWE_REV=r2 SWE_MANIFEST=ready.json
+    export SWE_TOKENIZER="${3:-ailab}" SWE_REV=r2 SWE_MANIFEST=ready.json
     export SWE_LOSS=swarm SWE_ATTENTION=split TASK_QUEUE_ENABLE=2 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
     export SWE_ASSETS="$MTP_DATASET_HOME" SWE_DATA="$WARMUP_MTP_DATASET_HOME/ml_data"
     export WISEMLOPS_BARRIER_TIMEOUT_SECONDS=${WISEMLOPS_BARRIER_TIMEOUT_SECONDS:-300}
-    base="$SWE_DATA/ml_data__ailab_swe_r2"
-    export SWE_DEV="$base/swe_dev_local" SWE_UPSTREAM="$base/swe_reference"
+    local tag=ailab_swe_r2
+    score_dir=score_local
+    if [[ "$SWE_TOKENIZER" == copy ]]; then
+        [[ $profile == r3 && $2 == cscf_muon_untied_embwd0 && $SWE_DATA_FORMAT == indexed ]] || exit 2
+        tag=copytiktok_swe_r2
+        score_dir=score_original
+        # The read-only CopyTikTok release has no Python sources. Verify the reference on Turbo.
+        export SWE_DEV="$SWE_DATA/ml_data__${tag}/swe_dev_original" SWE_UPSTREAM="$MTP_DATASET_HOME/swe_reference"
+    else
+        [[ $SWE_TOKENIZER == ailab ]] || exit 2
+        export SWE_DEV="$SWE_DATA/ml_data__${tag}/swe_dev_local" SWE_UPSTREAM="$SWE_DATA/ml_data__${tag}/swe_reference"
+    fi
     export MA_NUM_GPUS=${MA_NUM_GPUS:-8}
     nodes=${MA_NUM_HOSTS:-1}
     rank=${VC_TASK_INDEX:-0}
@@ -22,7 +32,7 @@ swe_prepare() {
     if [[ "$mode" != preflight && "$nodes" -gt 1 ]]; then
         : "${VC_TASK_INDEX:?}" "${MA_VJ_NAME:?}" "${MA_TASK_NAME:?}"
     fi
-    local args=(--warmup-home "$WARMUP_MTP_DATASET_HOME" --mount-wait "${SWE_MOUNT_WAIT_SECONDS:-60}")
+    local args=(--kind "$SWE_TOKENIZER" --warmup-home "$WARMUP_MTP_DATASET_HOME" --mount-wait "${SWE_MOUNT_WAIT_SECONDS:-60}")
     case "$SWE_DATA_FORMAT" in
         indexed) suffix=_indexed; args+=(--indexed) ;;
         packed) suffix= ;;
@@ -38,6 +48,7 @@ swe_prepare() {
                 if [[ $2 == cscf_muon_untied_embwd0 ]]; then
                     export SWE_TIE=0 SWE_EMBED_NO_WD=1
                     recipe=d2_cscfx3_untied_embwd0_nomtp_muon50
+                    if [[ $SWE_TOKENIZER == copy ]]; then recipe=${recipe}_copy; fi
                 fi
                 ;;
             *) exit 2 ;;
@@ -50,7 +61,7 @@ swe_prepare() {
     if [[ "$mode" == preflight ]]; then temp_root=${TMPDIR:-/tmp}; fi
     swe_tokenizer_tmp=$(mktemp -d "$temp_root/swe-tokenizer.XXXXXXXX")
     trap 'rm -rf -- "$swe_tokenizer_tmp"' EXIT
-    export SWE_TOKENIZER_DIR="$swe_tokenizer_tmp/ailab_swe_r2"
+    export SWE_TOKENIZER_DIR="$swe_tokenizer_tmp/$tag"
     args+=(--tokenizer-cache "$SWE_TOKENIZER_DIR" --check-task-storage)
     args+=(--tokenizer-mirror-home "${SWE_TOKENIZER_MIRROR_HOME:-/opt/huawei/dataset/huashan_zhh_wulan_turbo/swe_cloud}")
     local plan tokens hash prefix_json run_id
@@ -115,9 +126,13 @@ swe_run() {
     if [[ "$mode" == full && $rank == 0 && ${SWE_EVAL:-1} == 1 ]]; then
         local ckpt
         ckpt=$(printf '%s/iter_%07d/mp_rank_00/model_optim_rng.pt' "$SWE_SAVE" "$steps")
-        if [[ ! -s "$SWE_SAVE/score_local/summary.json" ]]; then
+        if [[ ! -s "$SWE_SAVE/$score_dir/summary.json" ]]; then
+            local score_args=()
+            if [[ $SWE_TOKENIZER == copy ]]; then
+                score_args+=(--copy-distances "$SWE_TOKENIZER_DIR/tokenizer.json")
+            fi
             torchrun --nnodes=1 --nproc-per-node="$MA_NUM_GPUS" --master-port=60555 \
-                experiments/swe_pretrain/score_dev.py "$SWE_ARM" "$ckpt" "$SWE_DEV" "$SWE_SAVE/score_local"
+                experiments/swe_pretrain/score_dev.py "$SWE_ARM" "$ckpt" "$SWE_DEV" "$SWE_SAVE/$score_dir" "${score_args[@]}"
         fi
     fi
 }

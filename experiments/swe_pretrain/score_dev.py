@@ -19,9 +19,11 @@ from models import backbone, BOS, EOS, COPY
 
 
 @torch.inference_mode()
-def score_document(model, ids, categories, context, plan, device, bos=1, eos=2, closing_logodds=None):
+def score_document(model, ids, categories, context, plan, device, bos=1, eos=2, closing_logodds=None, diagnostics=None):
     bits = 0.0
     count = 0
+    if diagnostics is not None:
+        groups, counts, bit_sums = diagnostics
     if closing_logodds is not None:
         # The native Dev audit found exactly one 2011 ("}}") + LF + closing-control
         # triplet per call. Its last byte belongs to the wrapper, spanning the arg boundary.
@@ -50,8 +52,13 @@ def score_document(model, ids, categories, context, plan, device, bos=1, eos=2, 
             ix = torch.from_numpy(ix).to(device)
             logits = F.linear(h[ix - 1], head).float()
             # Use the upstream per-position FP32 expression, sum in FP64 on host.
-            bits += ((torch.logsumexp(logits, dim=-1) - logits.gather(1,inputs[ix,None])[:,0]) /
-                     math.log(2.0)).cpu().double().sum().item()
+            token_bits = ((torch.logsumexp(logits, dim=-1) - logits.gather(1,inputs[ix,None])[:,0]) /
+                     math.log(2.0)).cpu().double()
+            bits += token_bits.sum().item()
+            if diagnostics is not None:
+                band = groups[targets[offset : offset + 512]]
+                counts += np.bincount(band, minlength=len(counts))
+                bit_sums += np.bincount(band, weights=token_bits.numpy(), minlength=len(counts))
             if closing_logodds is not None:
                 chosen = logits[:, 2011].clone()
                 logits[:, 2011] = -torch.inf
@@ -70,12 +77,19 @@ def main():
     p.add_argument(
         "--closing", action="store_true", help="Score the native v1 JSON closing piece on Flash Dev."
     )
+    p.add_argument("--copy-distances", type=Path, metavar="TOKENIZER_JSON",
+                   help="Also group CopyTikTok argument bits by distance to an earlier token pair")
     a = p.parse_args()
     if a.closing and a.arm == "published":
         p.error("The closing-piece signature belongs to the local AILab tokenizer")
     meta = json.loads((a.dev / "ready.json").read_text())
     recipe = None if a.arm == "published" else json.loads((a.checkpoint.parents[2] / "recipe.json").read_text())
     check_checkpoint(recipe, a.arm, "copy" if COPY else "ailab", meta)
+    if a.copy_distances:
+        if not COPY or a.closing or meta["view"] != "original":
+            p.error("Distance diagnostics require original CopyTikTok argument scoring")
+        import copy_distances as distances
+        canon = distances.canonical_ids(a.copy_distances)
     sys.path.insert(0, os.environ["SWE_UPSTREAM"])
     from swe_pretrain.bpb import plan
 
@@ -125,10 +139,18 @@ def main():
     rows = []
     for uid, repo, lo, n, nbytes in queues[dist.get_rank()]:
         closing = [] if a.closing else None
+        diagnostics = None
+        if a.copy_distances:
+            groups = distances.distance_bands(ids[lo : lo + n], canon, plan(n, a.context, None, int(ids[lo])))
+            counts = np.zeros(len(distances.BANDS), dtype=np.int64)
+            bit_sums = np.zeros(len(distances.BANDS), dtype=np.float64)
+            diagnostics = groups, counts, bit_sums
         bits, count = score_document(
-            model, ids[lo : lo + n], cats[lo : lo + n], a.context, plan, device, bos, eos, closing
+            model, ids[lo : lo + n], cats[lo : lo + n], a.context, plan, device, bos, eos, closing, diagnostics
         )
         rows.append(dict(id=uid, repo=repo, bits=bits, tokens=count, argument_bytes=nbytes))
+        if a.copy_distances:
+            rows[-1]["distance"] = distances.totals(counts, bit_sums, count, bits)
         if a.closing:
             rows[-1]["closing_logodds"] = closing
         if rank == 0 and len(rows) % 10 == 0:
@@ -173,6 +195,9 @@ def main():
             assert ntok == sum(meta["body_categories"][6:8])
             result.update(argument_tokens=ntok, agentic_bpb=sum(r["bits"] for r in rows) / nbytes)
             assert math.isfinite(result["agentic_bpb"])
+        if a.copy_distances:
+            grouped = distances.aggregate(rows, nbytes)
+            (a.out / "copy_distance.json").write_text(json.dumps(grouped, indent=2))
         (a.out / "summary.json").write_text(json.dumps(result, indent=2))
         print(result, flush=True)
     dist.destroy_process_group()

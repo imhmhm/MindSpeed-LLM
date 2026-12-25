@@ -2,17 +2,18 @@
 
 ## R3 云上 D2 系列，无 MTP
 
-WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，在所有节点挂载可写任务盘及只读预热盘 `warmup_huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B。脚本 1、2、3 和历史云上入口均默认使用 Turbo 任务目录。所有节点使用同一环境变量 `JOB_INDEX`，后续切换实验只改编号。
+WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，在所有节点挂载可写任务盘及只读预热盘 `warmup_huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B。四个编号和历史云上入口均默认使用 Turbo 任务目录。所有节点使用同一环境变量 `JOB_INDEX`，后续切换实验只改编号。
 
 | 环境变量 | 12 层模型代号 | 全局层 | 优化器 | 读取格式 | 实验脚本 |
 |---|---|---|---|---|---|
 | `JOB_INDEX=1` | `D2-CCFS-CFCSx2` | 3、6、10 | AdamW | IndexedDataset | `debug-mtp_swe-1.sh` |
 | `JOB_INDEX=2` | `D2-CSCFx3` | 4、8、12 | Muon + AdamW | IndexedDataset | `debug-mtp_swe-2.sh` |
 | `JOB_INDEX=3` | `D2-CSCFx3` | 4、8、12 | Muon + AdamW，输入词表免衰减 | IndexedDataset | `debug-mtp_swe-3.sh` |
+| `JOB_INDEX=4` | `D2-CSCFx3` | 4、8、12 | 同 Job 3，改用 CopyTikTok 32K | IndexedDataset | `debug-mtp_swe-4.sh` |
 
 C 代表短卷积，F 代表全局注意力，S 代表 256 窗口注意力。Job 2 取 [LFM3 官方配置](https://huggingface.co/LiquidAI/LFM3-1.7B-Base/blob/main/config.json) 的中段 CSCF，重复三次。历史 `D2-CFCSx3` 的全局层在 2、6、10。内部 `d2` 仍为模型家族标识。历史检查点缺少 `model_code` 时按 `ablation.pattern` 识别，缺少层序字段时按 `D2-CCFS-CFCSx2` 识别。
 
-三个编号使用同一份 IndexedDataset、相同的路径和训练入口。编号决定层序、优化器、峰值学习率和检查点目录。Job 2 在保持词表、数据顺序、首尾共享、无 MTP 和余弦日程形状的前提下，检验新组合的整体收益。两个长文件名仍指向原 AdamW 配方，旧 Packed 任务从 `mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh` 恢复。新 Job 2 使用统一编号入口和独立检查点目录。
+前三个编号使用同一份 IndexedDataset、相同的路径和训练入口。编号决定层序、优化器、峰值学习率和检查点目录。Job 2 在保持词表、数据顺序、首尾共享、无 MTP 和余弦日程形状的前提下，检验新组合的整体收益。两个长文件名仍指向原 AdamW 配方，旧 Packed 任务从 `mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh` 恢复。新 Job 2 使用统一编号入口和独立检查点目录。
 
 ### Job 3 独立词表对照
 
@@ -26,30 +27,39 @@ C 代表短卷积，F 代表全局注意力，S 代表 256 窗口注意力。Job
 | 其余需衰减参数 | AdamW | 0.1 | 27,648 |
 | 归一化等一维参数 | AdamW | 0 | 13,568 |
 
-两张表独立初始化，输入表初始化标准差 0.02，直接查表，输入倍率 1.0。输出表初始化标准差为 1/√512。两表均使用 5e-3 → 5e-4，倍率 1。全局 WD 仍为 0.1，通过 Megatron 的 `no_wd_decay_cond` 将输入表加入原有免衰减名单。只在脚本 3 启用，脚本 1、2 保持原有分组。首个 120 步探针、恢复和终点检查会将两张表各自的 FP32 主权重转回 BF16，与模型权重逐项核对，防止两表同形而分错组。
+两张表独立初始化，输入表初始化标准差 0.02，直接查表，输入倍率 1.0。输出表初始化标准差为 1/√512。两表均使用 5e-3 → 5e-4，倍率 1。全局 WD 仍为 0.1，通过 Megatron 的 `no_wd_decay_cond` 将输入表加入原有免衰减名单。在脚本 3、4 启用，脚本 1、2 保持原有分组。首个 120 步探针、恢复和终点检查会将两张表各自的 FP32 主权重转回 BF16，与模型权重逐项核对，防止两表同形而分错组。
 
 本组同时改变共享方式和输入表衰减，比较结果只代表组合效果。全量报告按第 74,767 步终点和两组相同的末段六点（含终点）分别比较。单独检验输入表衰减还需独立词表、两表 WD 均为 0.1 的对照。
 
+### Job 4 原作分词和数据对照
+
+克隆 Job 3，使用同一入口 `wisemlops/jobs/job_launcher_swe.sh`，所有节点设置 `JOB_INDEX=4`、`SWE_MODE=full`。移除旧任务的 `SWE_RUN_ID` 和路径覆盖值。沿用 Job 3 的 D2-CSCFx3、独立输入输出、输入倍率 1、输入表 WD 0、输出头 WD 0.1、无 MTP、Muon + AdamW 峰值 5e-3、余弦日程和种子 3668。独立初始化，32 卡目录为 `swe22_r3_indexed_d2_cscfx3_untied_embwd0_nomtp_muon50_copy_372fb8b28cb6_dp32_s3668`。
+
+- 预热盘下 `ml_data/ml_data__copytiktok_swe_r2/swe_pretrain_21mix_indexed` 提供原作模板离线编码的双字段 IndexedDataset。核对索引清单 `4db412a474ec`、原始发布清单 `372fb8b28cb6`、21 路 1,756,559 条会话和 62,884,999,458 个 token。DP32 每次更新 1,048,576 个位置，一遍 59,972 步，最后 200,414 个补齐位置不参与损失。前 120 步计入当次全量日程。
+- Turbo 任务根下的 `hf_model/copytiktok_swe_r2/{tokenizer.json,conjugates.npy}` 和 `swe_reference/` 已准备，按仓库固定哈希验收。Megatron `NullTokenizer` 只登记预编码 ID 范围，`vocab-size=32767` 包含附加保留行后为 32,768 行。主干 22,798,592，两张表各 16,777,216，模型合计 56,353,024。
+- 索引验证损失沿用训练标签与末尾 EOS。终点评测使用 `swe_dev_original` 的原版参数区间，写 `score_original/summary.json`。495 条会话共 1,872,119 个工具参数 token、6,968,299 字节。另写 `score_original/copy_distance.json`，按原作规范化二元组的最近历史匹配分组，分列首次、1～256、257～1,024、1,025 以上和上次匹配在当前评分窗口外的贡献。各组总 bits 除以全体参数字节后相加等于主指标。不要把预热探针当成质量结果。
+- [公开模型](https://huggingface.co/wchai/swe-pretrain-swarm-recipe-22.8m) 训练量为 119,943 × 524,288。完整语料多出 323,874 个位置。32 卡对照保持 Job 3 的全局批次，暂未对齐作者的更新次数、模型结构和训练器。
+
 ### 挂载和数据路径
 
-三个编号和历史长文件名都遵循 `debug-mtp_pt-3.sh` 的挂载约定。各节点保持 `USE_OBS=0`、`copy_data_to_cache=false`。仅代码和训练时的 tokenizer 使用节点本地缓存。旧变量 `SWE_STAGE_CACHE` 不再控制云上训练数据。
+四个编号和历史长文件名都遵循 `debug-mtp_pt-3.sh` 的挂载约定。各节点保持 `USE_OBS=0`、`copy_data_to_cache=false`。仅代码和训练时的 tokenizer 使用节点本地缓存。旧变量 `SWE_STAGE_CACHE` 不再控制云上训练数据。
 
 | 变量或参数 | 路径和用途 |
 |---|---|
 | `MTP_DATASET_HOME` | `/opt/huawei/dataset/huashan_zhh_wulan_turbo/swe_cloud`，可读写 |
 | `WARMUP_MTP_DATASET_HOME` | `/opt/huawei/dataset/warmup_huashan_zhh_wulan_pfs`，只读 |
 | `mount_dataset_mtp_task` | `$MTP_DATASET_HOME`，读词表，写同步标志、检查点、探针日志和评分 |
-| `mount_dataset_ml_data` | `$WARMUP_MTP_DATASET_HOME/ml_data`，读取发布清单、训练和验证分片、两套 Dev 和参考代码 |
+| `mount_dataset_ml_data` | `$WARMUP_MTP_DATASET_HOME/ml_data`，读取发布清单、训练和验证分片、两套 Dev 和 AILab 的参考代码 |
 | `data-cache-path` | `$MTP_DATASET_HOME/megatron_data_cache`，传给 Megatron 和双字段 GPTDataset。SWE 的有序采样计划在内存中构建 |
 
-平台已预热 `ml_data__ailab_swe_r2` 和 `ml_data__copytiktok_swe_r2`。三个编号都训练 AILab，均查验 `indexed.json`（SHA-256 前缀 `7a6f7ca2643e`）和 436 个训练与验证文件。训练前缀为 `swe_pretrain_21mix_indexed/part-000_text_document`。预检核对清单、文件大小、原生索引哈希、词表、模板、参考代码和 Dev。不会逐节点重读整库计算载荷哈希。预热清单不可见时默认重试 60 秒，`SWE_MOUNT_WAIT_SECONDS=0` 可立即诊断。请核对 `SWE source` 的预热盘路径和清单。不会回退到普通盘的数据副本。
+平台已预热 `ml_data__ailab_swe_r2` 和 `ml_data__copytiktok_swe_r2`。前三个编号都训练 AILab，均查验 `indexed.json`（SHA-256 前缀 `7a6f7ca2643e`）和 436 个训练与验证文件。训练前缀为 `swe_pretrain_21mix_indexed/part-000_text_document`。预检核对清单、文件大小、原生索引哈希、词表、模板、参考代码和 Dev。不会逐节点重读整库计算载荷哈希。预热清单不可见时默认重试 60 秒，`SWE_MOUNT_WAIT_SECONDS=0` 可立即诊断。请核对 `SWE source` 的预热盘路径和清单。不会回退到普通盘的数据副本。
 
 ### Turbo 任务目录与检查点
 
-平台挂载 `huashan_zhh_wulan_turbo` 和 `warmup_huashan_zhh_wulan_pfs` 即可。脚本默认设置 `USE_OBS=0`，从预热盘读取训练、验证分片和参考代码，从 Turbo 读取词表和检查点。作业环境中手动设置的 `MTP_DATASET_HOME` 优先，克隆旧任务时请移除指向普通 PFS 的旧值。所有节点使用同一根目录，程序不会跨盘搜索或切换保存位置。
+平台挂载 `huashan_zhh_wulan_turbo` 和 `warmup_huashan_zhh_wulan_pfs` 即可。脚本默认设置 `USE_OBS=0`，从预热盘读取训练和验证分片，从 Turbo 读取词表和检查点。参考代码在脚本 1～3 取自预热盘，脚本 4 取自 Turbo。作业环境中手动设置的 `MTP_DATASET_HOME` 优先，克隆旧任务时请移除指向普通 PFS 的旧值。所有节点使用同一根目录，程序不会跨盘搜索或切换保存位置。
 
 ```bash
-JOB_INDEX=3
+JOB_INDEX=4
 SWE_MODE=full
 ```
 
@@ -79,7 +89,7 @@ SWE_MODE=full
 
 各节点在 `probe_logs/step_0000120/` 或 `probe_logs/step_0000240/` 写入独立的 `worker-<编号>.log`，通过 `ma_utils.BarrierContextManager` 同步。节点 0 汇总所有 rank 的梯度检查，从实际包含最后一个 rank 的日志读取 120 条指标，核对损失、跳步、NaN 和检查点后写 `probe.json`。原 `probe.log` 保留。
 
-### 训练配置
+### 脚本 1～3 的 AILab 训练配置
 
 | 项目 | 新入口配置 |
 |---|---|
@@ -93,9 +103,9 @@ SWE_MODE=full
 
 **操作与验收**
 
-1. 新作业默认 `SWE_MODE=full`。先按完整 74,767 步日程训练 120 步。各节点核验本机梯度记录，主节点检查跳步、NaN、MTP 关闭、词表共享和衰减设置、模型权重、优化器分组与状态、RNG 和第 3,840 条样本的游标。在第 21–120 步计算每卡吞吐，在 `probe.json` 写出余下预计小时，打印 `SWE verified`。同一任务从第 121 步继续。首批样本不会重读，学习率不会重置。仅测速可设置 `SWE_MODE=probe` 后另用 full 恢复。
+1. 新作业默认 `SWE_MODE=full`。先按完整日程（32 卡 AILab 74,767 步，CopyTikTok 59,972 步）训练 120 步。各节点核验本机梯度记录，主节点检查跳步、NaN、MTP 关闭、词表共享和衰减设置、模型权重、优化器分组与状态、RNG 和第 3,840 条样本的游标。在第 21–120 步计算每卡吞吐，在 `probe.json` 写出余下预计小时，打印 `SWE verified`。同一任务从第 121 步继续。首批样本不会重读，学习率不会重置。仅测速可设置 `SWE_MODE=probe` 后另用 full 恢复。
 2. 仅预检可设 `SWE_MODE=preflight`。按平台变量 `MA_NUM_HOSTS` 与 `MA_NUM_GPUS` 推导卡数，核对两个挂载、训练清单和 WiseMLOps 参数。预检不启动 torchrun。
-3. 中断后用同一入口、拓扑、种子及运行标识恢复。已有完整终点时跳过训练。复跑独立实验时，`SWE_RUN_ID` 作为本入口目录后缀，不要同时写同一目录。训练完成后仅在首节点 8 卡评测 AILab 训练模板的 495 条会话，写入 `score_local/summary.json`。历史跨模板分数只留档。
+3. 中断后用同一入口、拓扑、种子及运行标识恢复。已有完整终点时跳过训练。复跑独立实验时，`SWE_RUN_ID` 作为本入口目录后缀，不要同时写同一目录。训练完成后仅在首节点 8 卡评测训练模板对应的 495 条会话，AILab 写入 `score_local/summary.json`，CopyTikTok 写入 `score_original/summary.json`。历史跨模板分数只留档。
 4. 32 卡纯训练小时约为 74,767 × 32,768 ÷ 每卡吞吐 ÷ 3,600。Job 1 探针为 44,880 tokens/s/NPU，约 15.16 小时。按本机 2B 两种优化器吞吐比估算，Job 2 约 41,600 tokens/s/NPU，对应 16.36 小时、523 卡时。以实际探针修订，写盘、评分及排队另计。
 
 **Job 2 选点**　原层序的 AILab 2B 等会话实验中，种子 3668 的 Muon 在 6e-4、1.2e-3 分别得到 0.249467、0.243848，同峰值 1.2e-3 的 AdamW 为 0.267704。该组使用独立输出头和 MTP。关闭 MTP、独立头的 0.4B 配对中，Muon 1.2e-3 的 D2-CFCSx3 为 0.511996，D2-CCFS-CFCSx2 为 0.593036。这些分数只对应历史结构。Job 2 按实验设定直接测试 5e-3 峰值，覆盖 Muon 和 AdamW 两组，含共享词表。DP32 下 2% 预热约 1,495 步，120 步探针仅覆盖预热初期。达到峰值前后还要检查 loss、梯度范数和跳步。训练恢复须使用各自的代码版本和目录。
@@ -141,7 +151,7 @@ SWE_MODE=full
 - `hf_model/ailab_swe_r2/` 保存词表、JSON 工具模板、HF 配置和共轭表。工具返回按新版默认值 user_grouped 序列化。HF 导出设置 `split_special_tokens=true`，分隔符由原生 SentencePiece 识别，代码字符串中的字面量 `<s>` 不会成为文档分隔符。
 - `ml_data/ml_data__ailab_swe_r2/swe_pretrain_21mix/ready.json` 为全量发布标记。每个 part 包含小端 uint16 输入 ID、uint8 未移位角色标签和文档索引。按顺序连续读取，单条会话不会跨文件，训练行可以跨文件。索引中的 offset 是分片内 token 偏移。配套分片按 SHA-256 回读验收后才发布 ready.json。prefix_2b.json 仅供本机初选和复验。
 - 只按训练对应的消息和工具调用格式计算 AgenticBPB。AILab 使用 `swe_dev_local/`，CopyTikTok 和公开权重使用 `swe_dev_original/`。固定相同的 495 条 Flash Dev 会话，工具参数总 bits 除以 6,968,299 个 UTF-8 字节。校验训练清单与 Dev 的模板、分词器、BOS、EOS。IndexedDataset 和 Packed 共用评测规则，LR 选择、层序与 WSD 比较均遵循本规则。
-- `swe_reference/` 固定上游参考、来源清单和许可证。数据处理代码用 `SWE_UPSTREAM` 读取作者版本。PFS 的 `ml_data__copytiktok_swe_r2` 也已全量发布。现有云上作业校验 AILab 的词表和发布哈希，仍按 AILab 的配置启动。
+- `swe_reference/` 固定上游参考、来源清单和许可证。数据处理代码用 `SWE_UPSTREAM` 读取作者版本。PFS 的 `ml_data__copytiktok_swe_r2` 也已全量发布。各编号分别校验对应的词表和发布哈希。
 
 训练时以目标 token 最后一个字节归类。0 至 8 类依次为普通上下文、系统、用户、思考、回答、调用外壳、新参数、已见参数、复制来源。第 9 类只作无效位置。MTP 和共轭目标只参与训练。评测按官方字符偏移生成独立工具参数掩码，使用半窗重叠、前一位置预测和 FP32 logsumexp，汇总总 bits 除以总参数字节。原始四组训练均为 AdamW 基座对照，未复刻作者全部优化器、按时间采样和权重平均策略。
 
