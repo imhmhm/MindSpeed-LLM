@@ -222,10 +222,11 @@ class RerankerTrainer(BaseTrainer):
           all_groups               全部组(含混合组)里的同标签网页对
           all_groups_plus_pos_neg  再加教师与标签同向的正–负对(δ = t_正 − t_负 > eps,
                                    正例为高分网页); 教师并列或反序的正负对不交给教师
-        --reranker-teacher-group-gate(默认关)再叠论文式 11 的 E_g 组级门: 混合组里教师把
-        任一负例排到所有正例之上(max(t_负) > max(t_正), 只看有分的行)时整组退出蒸馏——
-        同标签对也不收, 该组只剩逐条项; 纯组无正负可比、一侧全缺分的组无法判定, 均不受门
-        影响。论文里构组前的 τ_neg 数据侧筛(式 7)已保证保留负例与正例间隔 > 1, 门恒不
+        --reranker-teacher-group-gate(数值门限, 教师分单位, 与 cap / eps 同刻度; 默认 0 = 关,
+        判 0 直接跳过全部门的计算)再叠论文式 11 的 E_g 组级门: 混合组里最高负例分至少超出
+        最高正例分该门限(max(t_负) >= max(t_正) + gate, 只看有分的行)时整组退出蒸馏——
+        同标签对也不收, 该组只剩逐条项; 0.001 = 一个量化量子 = 论文严格口径(并列不触发);
+        纯组无正负可比、一侧全缺分的组无法判定, 均不受门影响。论文里构组前的 τ_neg 数据侧筛(式 7)已保证保留负例与正例间隔 > 1, 门恒不
         触发; 这里作为代码侧对照臂补上, 监控项报被门跳过的混合组占比。
         缺教师分的序列不进任何对。单边铰链只约束先后与最小间隔, 不回归教师的绝对分。
         评估 / 测试流可以没有教师分流(dataset 侧只对训练流强制要求): 这种 split 的批不带
@@ -298,7 +299,10 @@ class RerankerTrainer(BaseTrainer):
                              '--emit-teacher-scores')
         t_on_batch = w_teacher > 0 and teacher_scores is not None
         # E_g 组级门(式 11, 默认关): 只在教师项开着时才有意义
-        t_gate = t_on_batch and getattr(args, 'reranker_teacher_group_gate', False)
+        t_gate_m = float(getattr(args, 'reranker_teacher_group_gate', 0.0) or 0.0)
+        t_gate = t_on_batch and t_gate_m > 0.0
+        # 门限换算到量化整数刻度(与 cap 同刻度): 0.001 = 一个量子 = 论文式 11 的严格大于
+        t_gate_q = int(round(t_gate_m * TEACHER_SCORE_SCALE))
         if t_on_batch:
             if teacher_scores.shape != scores.shape:
                 raise ValueError(f'teacher_scores {tuple(teacher_scores.shape)} != batch rows '
@@ -346,7 +350,8 @@ class RerankerTrainer(BaseTrainer):
             gated = False
             if t_gate and pos and neg:
                 # E_g 组级门: max 比较在量化整数刻度上与原始分同次序, 不必除回刻度;
-                # 触发条件 = 教师把任一负例排到所有正例之上(严格大于, 并列算过门)
+                # 触发条件 = 最高负例分至少超出最高正例分 t_gate_m(教师分单位, 与 cap / eps
+                # 同刻度)。0.001 = 一个量子 = 论文式 11 的严格口径, 并列不触发
                 t_p_max = t_n_max = None
                 for i in pos:
                     t_v = t_q[r0 + i]
@@ -356,7 +361,7 @@ class RerankerTrainer(BaseTrainer):
                     t_v = t_q[r0 + i]
                     if t_v != TEACHER_SCORE_MISSING and (t_n_max is None or t_v > t_n_max):
                         t_n_max = t_v
-                if t_p_max is not None and t_n_max is not None and t_n_max > t_p_max:
+                if t_p_max is not None and t_n_max is not None and t_n_max >= t_p_max + t_gate_q:
                     gated = True
                     n_gated += 1
             if t_on_batch and not gated and (t_scope != 'pure_groups' or not pos or not neg):

@@ -142,14 +142,18 @@ class RerankerFeature(MindSpeedFeature):
         group.add_argument('--reranker-teacher-eps', type=float, default=0.2,
                            help='pairs with |t_i - t_j| <= eps are skipped (no teacher '
                                 'order; Yuanbao-Reranker uses 0.2).')
-        group.add_argument('--reranker-teacher-group-gate', action='store_true', default=False,
-                           help='E_g group gate (Yuanbao-Reranker Eq. 11): a mixed group '
-                                'whose teacher ranks some negative above every positive '
-                                '(max t_neg > max t_pos over non-missing scores) exits '
-                                'distillation entirely - its same-label pairs are skipped '
-                                'too and only the pointwise term keeps training it. Pure '
-                                'groups are never gated (no pos-neg order defined); a '
-                                'group with one side all-missing cannot be judged and '
+        group.add_argument('--reranker-teacher-group-gate', type=float, default=0.0,
+                           help='E_g group gate threshold (Yuanbao-Reranker Eq. 11), in '
+                                'teacher-score units like cap/eps. 0 = off: the whole gate '
+                                'computation is skipped. When > 0, a mixed group whose best '
+                                'negative beats its best positive by at least this margin '
+                                '(max t_neg >= max t_pos + gate over non-missing scores) '
+                                'exits distillation entirely - its same-label pairs are '
+                                'skipped too and only the pointwise term keeps training it. '
+                                '0.001 (one quantization step) reproduces the paper strict '
+                                'form (ties pass). Pure groups are never gated (no pos-neg '
+                                'order defined); a group with one side all-missing cannot '
+                                'be judged and '
                                 'stays. Off by default: the paper also applies the '
                                 'data-side tau_neg screen (Eq. 7) which keeps every '
                                 'trained negative a full 1.0 below the positive, so the '
