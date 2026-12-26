@@ -91,6 +91,9 @@ def render(argv):
         check(
             os.environ["USE_OBS"] == "0"
             and cfg.copy_data_to_cache is False
+            and cfg.huashan_obs_mtp_task == os.environ["SWE_PFS_OBS"]
+            and cfg.huashan_obs_ml_data == cfg.huashan_obs_mtp_task + "/ml_data"
+            and "--huashan_obs_mtp_task" not in flags and "--huashan_obs_ml_data" not in flags
             and cfg.sync_ckpt.enable is False
             and cfg.enable_tensorboard is False
             and cfg.enable_swanlab is False

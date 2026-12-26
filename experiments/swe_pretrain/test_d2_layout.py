@@ -55,6 +55,40 @@ class LayoutTest(unittest.TestCase):
                 p.numel() for p in reference.layers.parameters())
             self.assertEqual(delta, 395648 if pattern == LFM12 else 0)
 
+    def test_region_storage(self):
+        # REGION_NAME is diagnostic until it has been verified on training workers.
+        script = Path(__file__).resolve().with_name("cloud_job.sh")
+
+        def resolve(**overrides):
+            return subprocess.run(
+                ["bash", "-ec", 'source "$1"; swe_storage; echo "$USE_OBS" "${swe_storage_args[@]}"',
+                 "bash", str(script)],
+                env=dict(PATH=os.environ["PATH"], REGION_NAME="cn-southwest-2", USE_OBS="1", **overrides),
+                capture_output=True, text=True)
+
+        for region, site, release in [
+            ("cn-north-9", "wulan", "6da8818c3f45481ea72d2a5e8d3f339f"),
+            ("cn-southwest-2", "guiyang", "3517b7511fcd4035b7da2c18791fe1c2"),
+        ]:
+            result = resolve(JOB_REGION=region)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            mode, *args = result.stdout.split()
+            cfg = dict(arg.split("=", 1) for arg in args)
+            task = f"/opt/huawei/dataset/huashan_zhh_{site}_turbo/swe_cloud"
+            warmup = f"/opt/huawei/dataset/warmup_huashan_zhh_{site}_pfs/ml_data"
+            self.assertEqual((mode, cfg["copy_data_to_cache"]), ("0", "false"))
+            self.assertEqual(cfg["mount_dataset_mtp_task"], task)
+            self.assertEqual(cfg["mount_dataset_ml_data"], warmup)
+            self.assertEqual(cfg["data-cache-path"], task + "/megatron_data_cache")
+            self.assertTrue(cfg["huashan_obs_mtp_task"].endswith("/" + release))
+            self.assertEqual(cfg["huashan_obs_ml_data"], cfg["huashan_obs_mtp_task"] + "/ml_data")
+        self.assertEqual(resolve().stdout, resolve(JOB_REGION="cn-north-9").stdout)
+        self.assertEqual(resolve(JOB_REGION="unknown").returncode, 2)
+        for key in ("MTP_DATASET_HOME", "WARMUP_MTP_DATASET_HOME", "SWE_TOKENIZER_MIRROR_HOME"):
+            bad = resolve(JOB_REGION="cn-southwest-2", **{key: "/opt/huawei/dataset/huashan_zhh_wulan_pfs"})
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn(key, bad.stderr)
+
     def test_full_job_and_legacy_packed(self):
         # Exercise both phases and the score command without training or touching a real mount.
         with TemporaryDirectory() as tmp:
@@ -74,6 +108,7 @@ class LayoutTest(unittest.TestCase):
             stub = root / "python"
             stub.write_text("""#!/bin/bash
 if [[ "$1" == */full_plan.py ]]; then
+    [[ $USE_OBS == 0 && "$*" == *"--warmup-home $WARMUP_MTP_DATASET_HOME"* && "$*" != *"--stage"* ]] || exit 2
     if [[ $SWE_TOKENIZER == copy ]]; then
         [[ "$*" == *"--kind copy"* && "$*" == *"--indexed"* && $SWE_UPSTREAM == "$MTP_DATASET_HOME/swe_reference" ]] || exit 2
         echo '59972 1908 62884999458 372fb8b28cb6 {"kind":"copy"}'
@@ -93,9 +128,15 @@ echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$SWE_EMBED_NO
             (root / "torchrun").symlink_to(stub)
             env = dict(os.environ, PATH=tmp+":"+os.environ["PATH"], TMPDIR=tmp, MTP_SOURCE=str(src),
                        MTP_CODE_DIR=str(root / "run"), MTP_DATASET_HOME=tmp, SWE_SEED="3668",
-                       WARMUP_MTP_DATASET_HOME=tmp, MA_NUM_HOSTS="4", MA_NUM_GPUS="8", VC_TASK_INDEX="0",
+                       JOB_REGION="cn-north-9", SWE_TOKENIZER_MIRROR_HOME=tmp, WARMUP_MTP_DATASET_HOME=tmp,
+                       MA_NUM_HOSTS="4", MA_NUM_GPUS="8", VC_TASK_INDEX="0",
                        MA_TASK_NAME="test", MA_VJ_NAME="test", SWE_D2_PATTERN=CFCS, SWE_EMBED_NO_WD="1", SWE_EVAL="1",
                        SWE_D2_ROPE="stale", SWE_MODE="full", SWE_DATA_FORMAT="packed", SWE_RUN_ID="", TRACE=str(root / "trace"))
+
+            def recipe(line):
+                return [arg for arg in line.split() if not arg.startswith(
+                    ("huashan_obs_", "preloaded_tokenizer_dir="))]
+
             paths = set()
             job1_flags = {}
             for index, pattern, opt, reader in [
@@ -159,4 +200,21 @@ echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$SWE_EMBED_NO
                 else:
                     self.assertNotIn("--copy-distances", score)
                     self.assertTrue(score.endswith("score_local"))
+                if index != "old":
+                    Path(env["TRACE"]).write_text("")
+                    south = dict(env, JOB_INDEX=index, JOB_REGION="cn-southwest-2", REGION_NAME="cn-north-9",
+                                 REGION_SECRET="do-not-log", EXTRA_REGION="do-not-log")
+                    output = subprocess.run(["bash", str(jobs / file)], cwd=root, env=south,
+                                            capture_output=True, text=True, check=True).stdout
+                    self.assertIn("SWE ENV REGION_NAME=cn-north-9", output)
+                    self.assertIn("SWE ENV EXTRA_REGION=<set>", output)
+                    self.assertNotIn("REGION_SECRET", output)
+                    self.assertNotIn("do-not-log", output)
+                    self.assertIn("JOB_REGION=cn-southwest-2 USE_OBS=0", output)
+                    south_lines = Path(env["TRACE"]).read_text().splitlines()
+                    self.assertEqual(len(south_lines), 5)
+                    for pos in (0, 2):
+                        self.assertIn("3517b7511fcd4035b7da2c18791fe1c2/ml_data", south_lines[pos])
+                        self.assertIn("copy_data_to_cache=false", south_lines[pos])
+                        self.assertEqual(recipe(lines[pos]), recipe(south_lines[pos]))
             self.assertEqual(len(paths), 6)

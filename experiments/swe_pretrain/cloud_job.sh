@@ -1,5 +1,45 @@
 #!/bin/bash
 # Shared SWE scheduling. The numbered WiseMLOps jobs own the exact launch command.
+# Keep region selection independent of the numbered training recipes.
+swe_storage() {
+    export JOB_REGION=${JOB_REGION:-cn-north-9}
+    local site other path
+    case "$JOB_REGION" in
+        cn-north-9)
+            site=wulan
+            other=guiyang
+            SWE_PFS_OBS="obs://nsp-semtp-datafs-ailab-drcn-aiexplore-azs/aigc/data/6da8818c3f45481ea72d2a5e8d3f339f"
+            ;;
+        cn-southwest-2)
+            site=guiyang
+            other=wulan
+            SWE_PFS_OBS="obs://nsp-semtp-datafs-p05-drcn-aiexplore-azs/aigc/data/3517b7511fcd4035b7da2c18791fe1c2"
+            ;;
+        *) echo "JOB_REGION must be cn-north-9 or cn-southwest-2" >&2; exit 2 ;;
+    esac
+    # Both regions use a read-only warmup mount and a separate writable task mount.
+    export USE_OBS=0 SWE_PFS_OBS
+    local turbo="/opt/huawei/dataset/huashan_zhh_${site}_turbo/swe_cloud"
+    export MTP_DATASET_HOME=${MTP_DATASET_HOME:-$turbo}
+    export WARMUP_MTP_DATASET_HOME=${WARMUP_MTP_DATASET_HOME:-/opt/huawei/dataset/warmup_huashan_zhh_${site}_pfs}
+    export SWE_TOKENIZER_MIRROR_HOME=${SWE_TOKENIZER_MIRROR_HOME:-$turbo}
+    for path in MTP_DATASET_HOME WARMUP_MTP_DATASET_HOME SWE_TOKENIZER_MIRROR_HOME; do
+        if [[ ${!path} == *"huashan_zhh_${other}_"* ]]; then
+            echo "$path conflicts with JOB_REGION=$JOB_REGION. Remove the previous region's override." >&2
+            exit 2
+        fi
+    done
+    export SWE_ASSETS="$MTP_DATASET_HOME" SWE_DATA="$WARMUP_MTP_DATASET_HOME/ml_data"
+    swe_storage_args=(
+        huashan_obs_mtp_task="$SWE_PFS_OBS"
+        huashan_obs_ml_data="$SWE_PFS_OBS/ml_data"
+        mount_dataset_mtp_task="$MTP_DATASET_HOME"
+        mount_dataset_ml_data="$SWE_DATA"
+        copy_data_to_cache=false
+        data-cache-path="$MTP_DATASET_HOME/megatron_data_cache"
+    )
+}
+
 swe_prepare() {
     profile=$1
     local recipe=d2_tied_nomtp_adam12
@@ -7,7 +47,7 @@ swe_prepare() {
     export SWE_TOKENIZER="${3:-ailab}" SWE_REV=r2 SWE_MANIFEST=ready.json
     export SWE_LOSS=swarm SWE_ATTENTION=split TASK_QUEUE_ENABLE=2 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
-    export SWE_ASSETS="$MTP_DATASET_HOME" SWE_DATA="$WARMUP_MTP_DATASET_HOME/ml_data"
+    swe_storage
     export WISEMLOPS_BARRIER_TIMEOUT_SECONDS=${WISEMLOPS_BARRIER_TIMEOUT_SECONDS:-300}
     local tag=ailab_swe_r2
     score_dir=score_local
@@ -60,7 +100,7 @@ swe_prepare() {
         export SWE_D2_ROPE=C
         recipe=${recipe}_ropec
     fi
-    echo "SWE node=$rank mode=$mode data_format=$SWE_DATA_FORMAT warmup=$SWE_DATA task=$SWE_ASSETS"
+    echo "SWE node=$rank mode=$mode JOB_REGION=$JOB_REGION USE_OBS=$USE_OBS data_format=$SWE_DATA_FORMAT warmup=$SWE_DATA task=$SWE_ASSETS"
     # Keep the same verified HF files for the probe and the full launch on this node.
     local temp_root=/cache
     if [[ "$mode" == preflight ]]; then temp_root=${TMPDIR:-/tmp}; fi
@@ -68,7 +108,7 @@ swe_prepare() {
     trap 'rm -rf -- "$swe_tokenizer_tmp"' EXIT
     export SWE_TOKENIZER_DIR="$swe_tokenizer_tmp/$tag"
     args+=(--tokenizer-cache "$SWE_TOKENIZER_DIR" --check-task-storage)
-    args+=(--tokenizer-mirror-home "${SWE_TOKENIZER_MIRROR_HOME:-/opt/huawei/dataset/huashan_zhh_wulan_turbo/swe_cloud}")
+    args+=(--tokenizer-mirror-home "$SWE_TOKENIZER_MIRROR_HOME")
     local plan tokens hash prefix_json run_id
     plan=$(python experiments/swe_pretrain/full_plan.py "$MTP_DATASET_HOME" "$world" "${args[@]}")
     read -r steps interval tokens hash prefix_json <<< "$plan"

@@ -21,9 +21,6 @@ export PYTHONPATH="$PWD:$PWD/experiments/swe_pretrain:$PWD/wisemlops:${PYTHONPAT
 export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
 export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
 
-export USE_OBS=0
-MTP_DATASET_HOME="${MTP_DATASET_HOME:-/opt/huawei/dataset/huashan_zhh_wulan_turbo/swe_cloud}"
-WARMUP_MTP_DATASET_HOME="${WARMUP_MTP_DATASET_HOME:-/opt/huawei/dataset/warmup_huashan_zhh_wulan_pfs}"  ## 预热盘挂载
 export MIND_SPEED_LOG_LEVEL=ERROR
 
 export SWE_ARM=d2 SWE_DATA_FORMAT=indexed
@@ -34,15 +31,12 @@ swe_prepare r3
 swe_run \
     python wisemlops/launch.py \
     --config wisemlops/configs/ailab_swe_22m.yaml \
-    mount_dataset_mtp_task="$MTP_DATASET_HOME" \
-    mount_dataset_ml_data="$WARMUP_MTP_DATASET_HOME/ml_data" \
+    "${swe_storage_args[@]}" \
     model_name=ailab_swe_r2 \
     tokenizer_tag=ailab_swe_r2 \
     preloaded_tokenizer_dir="$SWE_TOKENIZER_DIR" \
     dataset_name=swe_pretrain_21mix_indexed \
     data_prefixes_and_weights="[part-000_text_document]" \
-    copy_data_to_cache=false \
-    data-cache-path="$MTP_DATASET_HOME/megatron_data_cache" \
     tensor-model-parallel-size=1 \
     pipeline-model-parallel-size=1 \
     context-parallel-size=1 \
