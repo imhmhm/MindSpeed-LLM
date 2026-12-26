@@ -95,7 +95,7 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
               code=subprocess.check_output(['git','rev-parse','HEAD'],cwd=FRAMEWORK,text=True).strip(),
               source_hashes={n:digest(HERE/n) for n in ('train.py','models.py','d2_layout.py','objective.py','packed.py','matched_dev.py','score_dev.py','auxiliary.py')})
     wsd = trial is not None and trial.get("scheduler") == "sr49_fixed"
-    for key in ("SWE_PAIRED_PREFIX", "SWE_R3", "SWE_TIE", "SWE_MTP", "SWE_SR49_FIXED", "SWE_D2_PATTERN"):
+    for key in ("SWE_PAIRED_PREFIX", "SWE_R3", "SWE_TIE", "SWE_MTP", "SWE_SR49_FIXED", "SWE_D2_PATTERN", "SWE_D2_ROPE"):
         env.pop(key, None)
     if trial:
         if not limit or limit["kind"] != kind:

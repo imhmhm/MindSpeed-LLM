@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.util
+import math
 import os
 from pathlib import Path
 from functools import lru_cache, partial
@@ -11,7 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from d2_layout import DEFAULT, init_order, init_source, model_code
+from d2_layout import DEFAULT, init_order, init_source, model_code, rope_bases
 
 COPY = os.environ.get("SWE_TOKENIZER", "ailab") == "copy"
 VOCAB, BOS, EOS, EOT = (32768, 32754, 32755, 32758) if COPY else (64509, 1, 2, 340)
@@ -123,9 +124,9 @@ def norm(x, weight):
     return F.rms_norm(x.float(), (x.shape[-1],), weight.float(), 1e-6).to(x.dtype)
 
 
-def rotate(x, pos):
+def rotate(x, pos, log_base):
     angle = pos.float()[:, None] * torch.exp(
-        -torch.arange(0, 64, 2, device=x.device).float() * (11.512925464970229 / 64)
+        -torch.arange(0, 64, 2, device=x.device).float() * (log_base / 64)
     )
     a, b = x.float().chunk(2, dim=-1)
     cs, sn = angle.cos()[:, None], angle.sin()[:, None]
@@ -187,6 +188,7 @@ class HybridBlock(nn.Module):
             self.taps = nn.Parameter(torch.empty(7, 512))
             nn.init.uniform_(self.taps, -(7**-0.5), 7**-0.5)
         else:
+            self.rope_log_base = math.log(rope_bases()[kind])
             self.qnorm = nn.Parameter(torch.ones(64))
             self.knorm = nn.Parameter(torch.ones(64))
             self.ktaps = nn.Parameter(torch.zeros(4, 128))
@@ -199,9 +201,9 @@ class HybridBlock(nn.Module):
             m = c * shifted(b * h, self.taps, pos)
         else:
             q, k, v = z.split((512, 128, 128), dim=-1)
-            q = rotate(norm(q.reshape(-1, 8, 64), self.qnorm), pos)
+            q = rotate(norm(q.reshape(-1, 8, 64), self.qnorm), pos, self.rope_log_base)
             k = norm(k.reshape(-1, 2, 64), self.knorm).flatten(1)
-            k = rotate(shifted(k, self.ktaps, pos, True).view(-1, 2, 64), pos)
+            k = rotate(shifted(k, self.ktaps, pos, True).view(-1, 2, 64), pos, self.rope_log_base)
             v = shifted(v, self.vtaps, pos, True).view(-1, 2, 64)
             m = gqa(q, k, v, ends, 256 if self.kind == "s" else 0, fast).flatten(1)
         x = x + self.out(m)

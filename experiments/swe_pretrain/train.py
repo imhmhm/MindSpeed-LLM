@@ -73,6 +73,8 @@ def datasets(counts):
         code = model_code(signature["arm"], os.environ.get("SWE_D2_PATTERN", DEFAULT))
         signature["model_code"] = code
         print(f"SWE model_code={code} optimizer={args.optimizer} peak={args.lr}", flush=True)
+        if settings and "rope_bases" in settings:
+            print(f"SWE D2 full-head RoPE bases={settings['rope_bases']}", flush=True)
         manifest = Path(os.environ["SWE_SAVE"]) / "recipe.json"
         if manifest.exists():
             old = json.loads(manifest.read_text())

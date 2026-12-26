@@ -82,6 +82,11 @@ if [[ "$1" == */full_plan.py ]]; then
     fi
     exit
 fi
+if [[ "$JOB_INDEX" == 5 ]]; then
+    [[ "$SWE_D2_ROPE" == C ]] || exit 3
+else
+    [[ -z "$SWE_D2_ROPE" ]] || exit 3
+fi
 echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$SWE_EMBED_NO_WD|$*" >> "$TRACE"
 """)
             stub.chmod(0o700)
@@ -90,13 +95,13 @@ echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$SWE_EMBED_NO
                        MTP_CODE_DIR=str(root / "run"), MTP_DATASET_HOME=tmp, SWE_SEED="3668",
                        WARMUP_MTP_DATASET_HOME=tmp, MA_NUM_HOSTS="4", MA_NUM_GPUS="8", VC_TASK_INDEX="0",
                        MA_TASK_NAME="test", MA_VJ_NAME="test", SWE_D2_PATTERN=CFCS, SWE_EMBED_NO_WD="1", SWE_EVAL="1",
-                       SWE_MODE="full", SWE_DATA_FORMAT="packed", SWE_RUN_ID="", TRACE=str(root / "trace"))
+                       SWE_D2_ROPE="stale", SWE_MODE="full", SWE_DATA_FORMAT="packed", SWE_RUN_ID="", TRACE=str(root / "trace"))
             paths = set()
             job1_flags = {}
             for index, pattern, opt, reader in [
                 ("1", "", "adam", "indexed"), ("2", CSCF, "muon-legacy", "indexed"),
                 ("3", CSCF, "muon-legacy", "indexed"), ("4", CSCF, "muon-legacy", "indexed"),
-                ("old", "", "adam", "packed")
+                ("5", CSCF, "muon-legacy", "indexed"), ("old", "", "adam", "packed")
             ]:
                 file = "mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh" if index == "old" else "job_launcher_swe.sh"
                 Path(env["TRACE"]).write_text("")
@@ -106,22 +111,23 @@ echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$SWE_EMBED_NO
                 self.assertEqual(len(lines), 5)
                 first, collect, final, verify, score = lines
                 path = first.split("|")[0]
-                tie, no_wd = ("0", "1") if index in ("3", "4") else ("1", "")
+                tie, no_wd = ("0", "1") if index in ("3", "4", "5") else ("1", "")
                 self.assertTrue(all(line.startswith(f"{path}|{pattern}|{tie}|0|{reader}|{no_wd}|") for line in lines))
                 paths.add(path)
                 for stage, phase in enumerate((first, final)):
                     # Jobs 1-3 all use the AILab epoch. Job 4 keeps Job 3's optimizer and switches the stream.
-                    if index == "4":
+                    if index in ("4", "5"):
                         for arg in ("model_name=copytiktok_swe_r2", "tokenizer_tag=copytiktok_swe_r2",
                                     "tokenizer-type=NullTokenizer", "vocab-size=32767", "train-iters=59972",
                                     "eval-interval=59972", "untie-embeddings-and-output-weights=true",
                                     "copy_data_to_cache=false"):
                             self.assertIn(arg, phase.split())
-                        self.assertIn("_copy_372fb8b28cb6_dp32_s3668", path)
+                        suffix = "_ropec" if index == "5" else ""
+                        self.assertIn(f"_copy{suffix}_372fb8b28cb6_dp32_s3668", path)
                         self.assertNotIn("ailab_swe_r2", phase)
                     if index in ("1", "2", "3"):
                         cmd = phase.split("|", 6)[-1].split()
-                        self.assertIn("untie-embeddings-and-output-weights=" + ("true" if index in ("3", "4") else "false"), cmd)
+                        self.assertIn("untie-embeddings-and-output-weights=" + ("true" if index == "3" else "false"), cmd)
                         shared = [x for x in cmd if not x.startswith(
                             ("optimizer=", "muon-legacy-", "lr=", "min-lr=", "preloaded_tokenizer_dir=", "untie-embeddings-and-output-weights="))]
                         if index == "1":
@@ -139,18 +145,18 @@ echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$SWE_EMBED_NO
                         self.assertIn("data_prefixes_and_weights=[part-000.ids.u16] ", phase)
                     if pattern:
                         self.assertIn("muon-legacy-ns-steps=5", phase)
-                        layout = "untied_embwd0" if index in ("3", "4") else "tied"
+                        layout = "untied_embwd0" if index in ("3", "4", "5") else "tied"
                         self.assertIn(f"swe22_r3_indexed_d2_cscfx3_{layout}_nomtp_muon50_", path)
                 self.assertIn("exit-interval=120", first)
-                steps, view = (59972, "original") if index == "4" else (74767, "local")
+                steps, view = (59972, "original") if index in ("4", "5") else (74767, "local")
                 self.assertIn(f"collect 120 32 {steps} 3668", collect)
                 self.assertNotIn("exit-interval", final)
                 self.assertIn(f"verify {steps} 32 {steps} 3668", verify)
                 self.assertIn(f"swe_dev_{view}", score)
-                if index == "4":
+                if index in ("4", "5"):
                     self.assertIn("score_original --copy-distances ", score)
                     self.assertTrue(score.endswith("/copytiktok_swe_r2/tokenizer.json"))
                 else:
                     self.assertNotIn("--copy-distances", score)
                     self.assertTrue(score.endswith("score_local"))
-            self.assertEqual(len(paths), 5)
+            self.assertEqual(len(paths), 6)

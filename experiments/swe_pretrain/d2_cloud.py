@@ -10,7 +10,7 @@ import sys
 import time
 from types import SimpleNamespace
 
-from d2_layout import CSCF, DEFAULT, model_code
+from d2_layout import CSCF, DEFAULT, ROPE_C, model_code, rope_bases
 from full_plan import COPY_TOKENS, TAGS, check
 from matched_dev import PUBLISHED, training_view
 
@@ -26,6 +26,8 @@ LENGTH = 32768
 def cloud_recipe():
     pattern = os.environ.get("SWE_D2_PATTERN", DEFAULT)
     check(pattern in (DEFAULT, CSCF), "Unrecognized cloud D2 layout")
+    if "SWE_D2_ROPE" in os.environ:
+        check(COPY and pattern == CSCF and rope_bases() == ROPE_C, "RoPE C requires the CopyTikTok CSCF recipe")
     check(not COPY or not tied_vocab(), "CopyTikTok cloud recipe requires independent tables")
     if not tied_vocab():
         check(pattern == CSCF, "Untied cloud recipe requires CSCF")

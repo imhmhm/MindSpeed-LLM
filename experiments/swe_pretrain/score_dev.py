@@ -14,7 +14,7 @@ import torch.nn.functional as F
 import torch_npu
 
 from matched_dev import check_checkpoint
-from d2_layout import DEFAULT, model_code
+from d2_layout import DEFAULT, model_code, restore_layout
 from models import backbone, BOS, EOS, COPY
 
 
@@ -111,7 +111,7 @@ def main():
         state = torch.load(a.checkpoint, weights_only=False, map_location="cpu")
         settings = recipe.get("ablation", {})
         if a.arm == "d2":
-            os.environ["SWE_D2_PATTERN"] = settings.get("pattern", DEFAULT)
+            restore_layout(settings)
         model = backbone(a.arm)
         if settings.get("tied"):
             from r3_recipe import share
@@ -180,6 +180,8 @@ def main():
             template_sha256=meta.get("template_sha256"),
             tokenizer_sha256=meta["tokenizer_sha256"],
         )
+        if a.arm == "d2" and "rope_bases" in settings:
+            result["rope_bases"] = settings["rope_bases"]
         if a.closing:
             odds = np.array([v for r in rows for v in r["closing_logodds"]])
             assert len(odds) == ntok == 16386 and np.isfinite(odds).all()

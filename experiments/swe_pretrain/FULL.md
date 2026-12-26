@@ -2,7 +2,7 @@
 
 ## R3 云上 D2 系列，无 MTP
 
-WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，在所有节点挂载可写任务盘及只读预热盘 `warmup_huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B。四个编号和历史云上入口均默认使用 Turbo 任务目录。所有节点使用同一环境变量 `JOB_INDEX`，后续切换实验只改编号。
+WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择分支 `zhanghengheng/dev_26.1.0_swe_pretrain_22m`，在所有节点挂载可写任务盘及只读预热盘 `warmup_huashan_zhh_wulan_pfs`，推荐 4 台 8 卡 910B。五个编号和历史云上入口均默认使用 Turbo 任务目录。所有节点使用同一环境变量 `JOB_INDEX`，后续切换实验只改编号。
 
 | 环境变量 | 12 层模型代号 | 全局层 | 优化器 | 读取格式 | 实验脚本 |
 |---|---|---|---|---|---|
@@ -10,6 +10,7 @@ WiseMLOps 统一选择启动文件 `wisemlops/jobs/job_launcher_swe.sh`。选择
 | `JOB_INDEX=2` | `D2-CSCFx3` | 4、8、12 | Muon + AdamW | IndexedDataset | `debug-mtp_swe-2.sh` |
 | `JOB_INDEX=3` | `D2-CSCFx3` | 4、8、12 | Muon + AdamW，输入词表免衰减 | IndexedDataset | `debug-mtp_swe-3.sh` |
 | `JOB_INDEX=4` | `D2-CSCFx3` | 4、8、12 | 同 Job 3，改用 CopyTikTok 32K | IndexedDataset | `debug-mtp_swe-4.sh` |
+| `JOB_INDEX=5` | `D2-CSCFx3`，RoPE C | 4、8、12 | 同 Job 4 | IndexedDataset | `debug-mtp_swe-5.sh` |
 
 C 代表短卷积，F 代表全局注意力，S 代表 256 窗口注意力。Job 2 取 [LFM3 官方配置](https://huggingface.co/LiquidAI/LFM3-1.7B-Base/blob/main/config.json) 的中段 CSCF，重复三次。历史 `D2-CFCSx3` 的全局层在 2、6、10。内部 `d2` 仍为模型家族标识。历史检查点缺少 `model_code` 时按 `ablation.pattern` 识别，缺少层序字段时按 `D2-CCFS-CFCSx2` 识别。
 
@@ -27,7 +28,7 @@ C 代表短卷积，F 代表全局注意力，S 代表 256 窗口注意力。Job
 | 其余需衰减参数 | AdamW | 0.1 | 27,648 |
 | 归一化等一维参数 | AdamW | 0 | 13,568 |
 
-两张表独立初始化，输入表初始化标准差 0.02，直接查表，输入倍率 1.0。输出表初始化标准差为 1/√512。两表均使用 5e-3 → 5e-4，倍率 1。全局 WD 仍为 0.1，通过 Megatron 的 `no_wd_decay_cond` 将输入表加入原有免衰减名单。在脚本 3、4 启用，脚本 1、2 保持原有分组。首个 120 步探针、恢复和终点检查会将两张表各自的 FP32 主权重转回 BF16，与模型权重逐项核对，防止两表同形而分错组。
+两张表独立初始化，输入表初始化标准差 0.02，直接查表，输入倍率 1.0。输出表初始化标准差为 1/√512。两表均使用 5e-3 → 5e-4，倍率 1。全局 WD 仍为 0.1，通过 Megatron 的 `no_wd_decay_cond` 将输入表加入原有免衰减名单。在脚本 3～5 启用，脚本 1、2 保持原有分组。首个 120 步探针、恢复和终点检查会将两张表各自的 FP32 主权重转回 BF16，与模型权重逐项核对，防止两表同形而分错组。
 
 本组同时改变共享方式和输入表衰减，比较结果只代表组合效果。全量报告按第 74,767 步终点和两组相同的末段六点（含终点）分别比较。单独检验输入表衰减还需独立词表、两表 WD 均为 0.1 的对照。
 
@@ -40,9 +41,20 @@ C 代表短卷积，F 代表全局注意力，S 代表 256 窗口注意力。Job
 - 索引验证损失沿用训练标签与末尾 EOS。终点评测使用 `swe_dev_original` 的原版参数区间，写 `score_original/summary.json`。495 条会话共 1,872,119 个工具参数 token、6,968,299 字节。另写 `score_original/copy_distance.json`，按原作规范化二元组的最近历史匹配分组，分列首次、1～256、257～1,024、1,025 以上和上次匹配在当前评分窗口外的贡献。各组总 bits 除以全体参数字节后相加等于主指标。不要把预热探针当成质量结果。
 - [公开模型](https://huggingface.co/wchai/swe-pretrain-swarm-recipe-22.8m) 训练量为 119,943 × 524,288。完整语料多出 323,874 个位置。32 卡对照保持 Job 3 的全局批次，暂未对齐作者的更新次数、模型结构和训练器。
 
+### Job 5 分层 RoPE 对照
+
+克隆 Job 4，将统一入口的 `JOB_INDEX` 设为 `5`。默认 `SWE_MODE=full`，保留 DP32、32K、种子 3668、CopyTikTok 原模板、训练日程和评分。使用相同初值从第 0 步开始。Job 5 的目录为 `swe22_r3_indexed_d2_cscfx3_untied_embwd0_nomtp_muon50_copy_ropec_372fb8b28cb6_dp32_s3668`，重启只续训本目录。
+
+| 全部 64 维 Q/K 做旋转 | 滑窗层 2、6、10 | 全局层 4、8、12 |
+|---|---:|---:|
+| Job 4 | 100,000 | 100,000 |
+| Job 5 方案 C | 10,000 | 1,000,000 |
+
+脚本自动设置 `SWE_D2_ROPE=C`。预检的 `settings.rope_bases`、训练目录的 `recipe.json` 中的 `ablation.rope_bases` 和 `score_original/summary.json` 都应记录 `{"s": 10000, "f": 1000000}`。独立评分按检查点配方恢复旋转频率，旧任务缺少字段时沿用两类均为 100,000。比较 Job 4 和 Job 5 可以检验两个 base 同时调整的影响，不能拆分各层单独贡献。
+
 ### 挂载和数据路径
 
-四个编号和历史长文件名都遵循 `debug-mtp_pt-3.sh` 的挂载约定。各节点保持 `USE_OBS=0`、`copy_data_to_cache=false`。仅代码和训练时的 tokenizer 使用节点本地缓存。旧变量 `SWE_STAGE_CACHE` 不再控制云上训练数据。
+五个编号和历史长文件名都遵循 `debug-mtp_pt-3.sh` 的挂载约定。各节点保持 `USE_OBS=0`、`copy_data_to_cache=false`。仅代码和训练时的 tokenizer 使用节点本地缓存。旧变量 `SWE_STAGE_CACHE` 不再控制云上训练数据。
 
 | 变量或参数 | 路径和用途 |
 |---|---|
@@ -56,10 +68,10 @@ C 代表短卷积，F 代表全局注意力，S 代表 256 窗口注意力。Job
 
 ### Turbo 任务目录与检查点
 
-平台挂载 `huashan_zhh_wulan_turbo` 和 `warmup_huashan_zhh_wulan_pfs` 即可。脚本默认设置 `USE_OBS=0`，从预热盘读取训练和验证分片，从 Turbo 读取词表和检查点。参考代码在脚本 1～3 取自预热盘，脚本 4 取自 Turbo。作业环境中手动设置的 `MTP_DATASET_HOME` 优先，克隆旧任务时请移除指向普通 PFS 的旧值。所有节点使用同一根目录，程序不会跨盘搜索或切换保存位置。
+平台挂载 `huashan_zhh_wulan_turbo` 和 `warmup_huashan_zhh_wulan_pfs` 即可。脚本默认设置 `USE_OBS=0`，从预热盘读取训练和验证分片，从 Turbo 读取词表和检查点。参考代码在脚本 1～3 取自预热盘，脚本 4、5 取自 Turbo。作业环境中手动设置的 `MTP_DATASET_HOME` 优先，克隆旧任务时请移除指向普通 PFS 的旧值。所有节点使用同一根目录，程序不会跨盘搜索或切换保存位置。
 
 ```bash
-JOB_INDEX=4
+JOB_INDEX=5
 SWE_MODE=full
 ```
 

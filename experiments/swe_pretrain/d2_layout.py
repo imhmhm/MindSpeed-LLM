@@ -1,5 +1,33 @@
 """Stable display codes for the 12-layer SWE D2 family. Keep 'd2' as the dispatch key."""
 
+import os
+
+# Full-head rotation for both variants. An absent setting identifies pre-Job-5 checkpoints.
+DEFAULT_ROPE = {"s": 100_000, "f": 100_000}
+ROPE_C = {"s": 10_000, "f": 1_000_000}
+
+
+def rope_bases():
+    mode = os.environ.get("SWE_D2_ROPE")
+    if mode is None:
+        return DEFAULT_ROPE
+    if mode != "C":
+        raise ValueError(f"Unknown SWE_D2_ROPE={mode!r}")
+    return ROPE_C
+
+
+def restore_layout(settings):
+    """Choose the checkpoint's layer order and RoPE even in a different scoring shell."""
+    os.environ["SWE_D2_PATTERN"] = settings.get("pattern", DEFAULT)
+    bases = settings.get("rope_bases", DEFAULT_ROPE)
+    if bases == DEFAULT_ROPE:
+        os.environ.pop("SWE_D2_ROPE", None)
+    elif bases == ROPE_C:
+        os.environ["SWE_D2_ROPE"] = "C"
+    else:
+        raise ValueError(f"Unknown D2 checkpoint RoPE bases: {bases}")
+
+
 DEFAULT = "ccfscfcscfcs"
 CFCS = "cfcs" * 3
 CSCF = "cscf" * 3

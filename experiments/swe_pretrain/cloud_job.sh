@@ -3,7 +3,7 @@
 swe_prepare() {
     profile=$1
     local recipe=d2_tied_nomtp_adam12
-    unset SWE_R3 SWE_TIE SWE_MTP SWE_PAIRED_PREFIX SWE_SR49_FIXED SWE_STAGE_CACHE SWE_D2_PATTERN SWE_EMBED_NO_WD
+    unset SWE_R3 SWE_TIE SWE_MTP SWE_PAIRED_PREFIX SWE_SR49_FIXED SWE_STAGE_CACHE SWE_D2_PATTERN SWE_EMBED_NO_WD SWE_D2_ROPE
     export SWE_TOKENIZER="${3:-ailab}" SWE_REV=r2 SWE_MANIFEST=ready.json
     export SWE_LOSS=swarm SWE_ATTENTION=split TASK_QUEUE_ENABLE=2 PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
@@ -54,6 +54,11 @@ swe_prepare() {
             *) exit 2 ;;
         esac
         args+=(--emit-prefix)
+    fi
+    if [[ -n ${4:-} ]]; then
+        [[ $SWE_TOKENIZER == copy && $4 == C ]] || exit 2
+        export SWE_D2_ROPE=C
+        recipe=${recipe}_ropec
     fi
     echo "SWE node=$rank mode=$mode data_format=$SWE_DATA_FORMAT warmup=$SWE_DATA task=$SWE_ASSETS"
     # Keep the same verified HF files for the probe and the full launch on this node.

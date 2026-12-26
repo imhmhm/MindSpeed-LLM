@@ -6,7 +6,7 @@ import os
 from torch import nn
 from torch.nn import functional as F
 
-from d2_layout import model_code
+from d2_layout import model_code, rope_bases
 
 
 def scale_for(arm):
@@ -34,6 +34,10 @@ def ablation(args):
     if bool(args.untie_embeddings_and_output_weights) == tied:
         raise ValueError("Inconsistent WiseMLOps and model embedding settings")
     layout = {}
+    if "SWE_D2_ROPE" in os.environ:
+        if os.environ["SWE_ARM"] != "d2":
+            raise ValueError("D2 RoPE override requires D2")
+        layout["rope_bases"] = rope_bases()
     if os.environ.get("SWE_EMBED_NO_WD") == "1":
         if tied or mtp or os.environ["SWE_ARM"] != "d2" or args.optimizer != "muon-legacy" or args.weight_decay != 0.1:
             raise ValueError("Expected untied D2, no MTP, Muon + AdamW and head WD 0.1")
