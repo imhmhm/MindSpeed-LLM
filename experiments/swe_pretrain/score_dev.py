@@ -14,8 +14,9 @@ import torch.nn.functional as F
 import torch_npu
 
 from matched_dev import check_checkpoint
-from d2_layout import DEFAULT, model_code, restore_layout
-from models import backbone, BOS, EOS, COPY
+from d2_layout import DEFAULT, model_code
+from swe_arch import recipe_width
+from models import backbone, checkpoint_backbone, BOS, EOS, COPY
 
 
 @torch.inference_mode()
@@ -110,19 +111,7 @@ def main():
     else:
         state = torch.load(a.checkpoint, weights_only=False, map_location="cpu")
         settings = recipe.get("ablation", {})
-        if a.arm == "d2":
-            restore_layout(settings)
-        model = backbone(a.arm)
-        if settings.get("tied"):
-            from r3_recipe import share
-            share(model, settings["input_scale"])
-        model.load_state_dict(
-            {
-                k.removeprefix("backbone."): v
-                for k, v in state["model"].items()
-                if k.startswith("backbone.")
-            }
-        )
+        model = checkpoint_backbone(state, recipe)
         bos, eos = (None if COPY else BOS), EOS
         model.to(device=device, dtype=torch.bfloat16).eval()
     del state
@@ -180,6 +169,8 @@ def main():
             template_sha256=meta.get("template_sha256"),
             tokenizer_sha256=meta["tokenizer_sha256"],
         )
+        if recipe is not None:
+            result["ffn_hidden_size"] = recipe_width(recipe)
         if a.arm == "d2" and "rope_bases" in settings:
             result["rope_bases"] = settings["rope_bases"]
         if a.closing:

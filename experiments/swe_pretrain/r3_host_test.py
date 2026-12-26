@@ -3,6 +3,7 @@
 import sys, json, os, types, argparse
 from pathlib import Path
 from types import SimpleNamespace
+from swe_arch import LEGACY_FFN
 import torch
 from torch import nn
 from unittest.mock import patch
@@ -11,6 +12,7 @@ import importlib.util
 parser = argparse.ArgumentParser()
 parser.add_argument("out", type=Path)
 parser.add_argument("--cache", type=Path, default=Path("/cache/swe22_r2"))
+parser.add_argument("--ffn-hidden-size", type=int)
 args = parser.parse_args()
 root = Path(__file__).resolve().parent
 stubs = {}
@@ -52,8 +54,8 @@ os.environ.update(SWE_R3="1", SWE_REV="r2", SWE_LOSS="swarm", SWE_PAIRED_PREFIX=
 bk = t.backbone
 
 
-def model_fn(name):
-    return bk(name, optimized=False)
+def model_fn(name, **kwargs):
+    return bk(name, optimized=False, **kwargs)
 
 
 t.backbone = model_fn
@@ -62,6 +64,7 @@ labels = torch.tensor([[71, 15, 99, 524, 285, 39, 31, 5, 62, 872, 944, t.EOS]])
 cats = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 6, 7, 8, 9]])
 report = {}
 for arm in ("d2", "inkling"):
+    params.ffn_hidden_size = LEGACY_FFN[arm] if args.ffn_hidden_size is None else args.ffn_hidden_size
     cases = [("base", False, True), ("nomtp", False, False), ("tied", True, True)]
     if arm == "d2" and kind == "ailab":
         cases.append(("tied_nomtp", True, False))
@@ -87,7 +90,7 @@ for arm in ("d2", "inkling"):
             tied_main = pair[:2].detach()
         if label == "tied_nomtp":
             torch.testing.assert_close(tied_main, pair, rtol=0, atol=0)
-            assert sum(p.numel() for p in m.parameters()) == 55_827_200
+            assert sum(p.numel() for p in m.parameters()) == 55_827_200 + 12 * 3 * 512 * (params.ffn_hidden_size - LEGACY_FFN[arm])
             assert set(m.state_dict()) == {"backbone." + key for key in m.backbone.state_dict()}
             assert "backbone.embed.weight" not in m.state_dict()
             assert tuple(m.backbone.lm_head.weight.shape) == (64509, 512)

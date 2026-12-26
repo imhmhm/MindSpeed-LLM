@@ -109,7 +109,7 @@ swe_prepare() {
     export SWE_TOKENIZER_DIR="$swe_tokenizer_tmp/$tag"
     args+=(--tokenizer-cache "$SWE_TOKENIZER_DIR" --check-task-storage)
     args+=(--tokenizer-mirror-home "$SWE_TOKENIZER_MIRROR_HOME")
-    local plan tokens hash prefix_json run_id
+    local plan hash prefix_json
     plan=$(python experiments/swe_pretrain/full_plan.py "$MTP_DATASET_HOME" "$world" "${args[@]}")
     read -r steps interval tokens hash prefix_json <<< "$plan"
     seed=${SWE_SEED:-3668}
@@ -122,7 +122,26 @@ swe_prepare() {
         run_id=${SWE_RUN_ID:-swe22_r2${suffix}_${SWE_ARM}_${hash}_dp${world}_s${seed}}
     fi
     [[ "$run_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || exit 2
-    export SWE_SAVE="$MTP_DATASET_HOME/ckpt/mcore/$run_id"
+}
+
+swe_checkpoint() {
+    # Read the actual WiseMLOps override before looking for any existing checkpoint.
+    local arg width= name=$run_id
+    for arg in "$@"; do
+        if [[ $arg == ffn-hidden-size=* ]]; then
+            width=${arg#*=}
+        fi
+    done
+    if [[ ! $width =~ ^[1-9][0-9]*$ ]]; then
+        echo "SWE requires a positive integer ffn-hidden-size" >&2
+        exit 2
+    fi
+    export SWE_FFN_HIDDEN_SIZE="$width"
+    case "$SWE_ARM:$width" in
+        d2:680|inkling:576) ;;  # Preserve existing experiment directories.
+        *) name="${name}_ffn${width}" ;;
+    esac
+    export SWE_SAVE="$MTP_DATASET_HOME/ckpt/mcore/$name"
     last=0
     if [[ -f "$SWE_SAVE/latest_checkpointed_iteration.txt" ]]; then
         last=$(cat "$SWE_SAVE/latest_checkpointed_iteration.txt")
@@ -135,10 +154,11 @@ swe_prepare() {
         ! grep -q 'elapsed time per iteration' "$SWE_SAVE/probe.log"; then
         probe_end=240
     fi
-    echo "SWE arm=$SWE_ARM DP=$world GBS=$world tokens=$tokens steps=$steps checkpoint=$SWE_SAVE last=$last probe_end=$probe_end"
+    echo "SWE arm=$SWE_ARM ffn_hidden_size=$width DP=$world GBS=$world tokens=$tokens steps=$steps checkpoint=$SWE_SAVE last=$last probe_end=$probe_end"
 }
 
 swe_run() {
+    swe_checkpoint "$@"
     local checker=experiments/swe_pretrain/d2_cloud.py
     if [[ "$mode" == preflight ]]; then
         if [[ $profile == r3 ]]; then

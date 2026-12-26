@@ -127,7 +127,7 @@ echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$SWE_EMBED_NO
             stub.chmod(0o700)
             (root / "torchrun").symlink_to(stub)
             env = dict(os.environ, PATH=tmp+":"+os.environ["PATH"], TMPDIR=tmp, MTP_SOURCE=str(src),
-                       MTP_CODE_DIR=str(root / "run"), MTP_DATASET_HOME=tmp, SWE_SEED="3668",
+                       MTP_CODE_DIR=str(root / "run"), MTP_DATASET_HOME=tmp, SWE_SEED="3668", SWE_FFN_HIDDEN_SIZE="680",
                        JOB_REGION="cn-north-9", SWE_TOKENIZER_MIRROR_HOME=tmp, WARMUP_MTP_DATASET_HOME=tmp,
                        MA_NUM_HOSTS="4", MA_NUM_GPUS="8", VC_TASK_INDEX="0",
                        MA_TASK_NAME="test", MA_VJ_NAME="test", SWE_D2_PATTERN=CFCS, SWE_EMBED_NO_WD="1", SWE_EVAL="1",
@@ -218,3 +218,15 @@ echo "$SWE_SAVE|$SWE_D2_PATTERN|$SWE_TIE|$SWE_MTP|$SWE_DATA_FORMAT|$SWE_EMBED_NO
                         self.assertIn("copy_data_to_cache=false", south_lines[pos])
                         self.assertEqual(recipe(lines[pos]), recipe(south_lines[pos]))
             self.assertEqual(len(paths), 6)
+            # Point the old width at a completed job. A new width must still run its own probe.
+            Path(path).mkdir(parents=True, exist_ok=True)
+            (Path(path) / "latest_checkpointed_iteration.txt").write_text("74767")
+            Path(env["TRACE"]).write_text("")
+            subprocess.run(["bash", str(jobs / file)], cwd=root,
+                           env=dict(env, JOB_INDEX="old", SWE_FFN_HIDDEN_SIZE="672"),
+                           capture_output=True, check=True)
+            other = Path(env["TRACE"]).read_text().splitlines()
+            self.assertEqual(len(other), 5)
+            self.assertTrue(all(line.startswith(path + "_ffn672|") for line in other))
+            self.assertIn("ffn-hidden-size=672", other[0])
+            self.assertIn("exit-interval=120", other[0])

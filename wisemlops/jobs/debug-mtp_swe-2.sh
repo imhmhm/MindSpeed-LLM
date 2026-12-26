@@ -43,7 +43,7 @@ swe_run \
     seq-length=32768 \
     micro-batch-size=1 \
     global-batch-size="$world" \
-    ffn-hidden-size=680 \
+    ffn-hidden-size="${SWE_FFN_HIDDEN_SIZE:-680}" \
     untie-embeddings-and-output-weights=false \
     optimizer=muon-legacy \
     muon-legacy-matched-adamw-rms=0.2 \

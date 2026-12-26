@@ -13,14 +13,24 @@ from types import SimpleNamespace
 from d2_layout import CSCF, DEFAULT, ROPE_C, model_code, rope_bases
 from full_plan import COPY_TOKENS, TAGS, check
 from matched_dev import PUBLISHED, training_view
+from swe_arch import FIXED, checkpoint_width, reject_rotary_override, validate_architecture
 
 KIND = os.environ.get("SWE_TOKENIZER", "ailab")
 COPY = KIND == "copy"
 TOKENS = COPY_TOKENS if COPY else 78_398_042_433
 VOCAB_SHAPE = (32768 if COPY else 64509, 512)
 VOCAB_PARAMS = math.prod(VOCAB_SHAPE)
-PARAMETERS = 22_798_592 + VOCAB_PARAMS
 LENGTH = 32768
+
+
+def projection_parameters(width):
+    # Six C and six attention blocks, each with a mix, output and gated MLP.
+    return 6 * 512 * (1536 + 768) + 12 * 512 * (512 + 3 * width)
+
+
+def parameter_count(width, tied):
+    norms_and_filters = 25 * 512 + 6 * (7 * 512 + 2 * 64 + 2 * 4 * 128)
+    return projection_parameters(width) + norms_and_filters + VOCAB_PARAMS * (1 if tied else 2)
 
 
 def cloud_recipe():
@@ -124,6 +134,11 @@ def render(argv):
             # NullTokenizer adds one reserved row. The actual corpus IDs are already encoded.
             check(get("tokenizer-type") == "NullTokenizer" and int(get("vocab-size")) + 1 == VOCAB_SHAPE[0],
                   "Wrong CopyTikTok vocabulary")
+        reject_rotary_override(flags)
+        arch = {k: cfg.get(k.replace("_", "-")) for k in FIXED}
+        arch["add_bias_linear"] = "--disable-bias-linear" not in flags
+        width = validate_architecture(SimpleNamespace(**arch, ffn_hidden_size=cfg.get("ffn-hidden-size")))
+        check(width == int(os.environ.get("SWE_FFN_HIDDEN_SIZE", width)), "FFN differs from job directory")
         required = {
             "train-iters": steps,
             "global-batch-size": world,
@@ -132,7 +147,7 @@ def render(argv):
             "tensor-model-parallel-size": 1,
             "pipeline-model-parallel-size": 1,
             "context-parallel-size": 1,
-            "ffn-hidden-size": 680,
+            "ffn-hidden-size": width,
             "hidden-size": 512,
             "num-layers": 12,
             "save-interval": probe_end if probe else math.ceil(2e9 / (world * LENGTH)),
@@ -267,7 +282,7 @@ def check_untied_decay(optimizer, model):
     check(not expected, "Missing vocabulary optimizer weights")
 
 
-def check_muon_state(opt, model, step, *, tied=True):
+def check_muon_state(opt, model, step, *, width, tied=True):
     """Check the 48 block matrices, vocabulary, filters and norms from a real save."""
     import torch
 
@@ -277,8 +292,8 @@ def check_muon_state(opt, model, step, *, tied=True):
             projection = name.startswith("backbone.layers.") and name.endswith(".weight")
             shapes[projection][tuple(p.shape)] += 1
     check(sum(shapes[True].values()) == 48
-          and sum(math.prod(shape) * n for shape, n in shapes[True].items()) == 22_757_376
-          and sum(math.prod(shape) * n for shape, n in shapes[False].items()) == 41_216 + VOCAB_PARAMS * (1 if tied else 2),
+          and sum(math.prod(shape) * n for shape, n in shapes[True].items()) == projection_parameters(width)
+          and sum(math.prod(shape) * n for shape, n in shapes[False].items()) == parameter_count(width, tied) - projection_parameters(width),
           "Unexpected D2 parameter split")
     seen = set()
     for group in opt["param_groups"]:
@@ -309,6 +324,9 @@ def validate_state(obj, recipe, step, world, horizon, seed):
     from r3_recipe import ablation
 
     a = obj["args"]
+    validate_architecture(a)
+    requested = os.environ.get("SWE_FFN_HIDDEN_SIZE")
+    width = checkpoint_width(obj, recipe, None if requested is None else int(requested))
     pattern, optimizer = cloud_recipe()
     check(
         horizon == math.ceil(TOKENS / (world * LENGTH))
@@ -376,15 +394,16 @@ def validate_state(obj, recipe, step, world, horizon, seed):
                   and model["backbone.embed.weight"].data_ptr() != model["backbone.lm_head.weight"].data_ptr(),
                   "Expected separate embedding and output weights")
             check_untied_decay(obj["optimizer"], model)
-        check_muon_state(opt, model, step, tied=tied_vocab())
-        return
+        check_muon_state(opt, model, step, width=width, tied=tied_vocab())
+        return width
     states = opt["state"]
     for key in ("exp_avg", "exp_avg_sq"):
         check(
-            sum(x[key].numel() for x in states.values()) == PARAMETERS
+            sum(x[key].numel() for x in states.values()) == parameter_count(width, True)
             and all(torch.isfinite(x[key]).all() for x in states.values()),
             "Unexpected Adam state " + key,
         )
+    return width
 
 
 def probe_logs(save, step, world):
@@ -416,10 +435,10 @@ def verify(step, world, horizon, seed, *, legacy=False):
     check(int((save / "latest_checkpointed_iteration.txt").read_text()) == step, "Unexpected checkpoint")
     path = save / f"iter_{step:07d}" / "mp_rank_00/model_optim_rng.pt"
     obj = torch.load(path, weights_only=False, map_location="cpu", mmap=True)
-    validate_state(obj, json.loads((save / "recipe.json").read_text()), step, world, horizon, seed)
+    width = validate_state(obj, json.loads((save / "recipe.json").read_text()), step, world, horizon, seed)
     pattern, optimizer = cloud_recipe()
     report = dict(step=step, world=world, horizon=horizon, seed=seed, verified=True,
-                  parameters=PARAMETERS if tied_vocab() else PARAMETERS + VOCAB_PARAMS,
+                  ffn_hidden_size=width, parameters=parameter_count(width, tied_vocab()),
                   model_code=model_code("d2", pattern), optimizer=optimizer, lr=obj["args"].lr)
     if not tied_vocab():
         report.update(tied=False, embedding_wd=0.0, lm_head_wd=0.1)

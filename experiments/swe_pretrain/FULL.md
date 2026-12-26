@@ -16,6 +16,24 @@ C 代表短卷积，F 代表全局注意力，S 代表 256 窗口注意力。Job
 
 前三个编号使用同一份 IndexedDataset、相同的路径和训练入口。编号决定层序、优化器、峰值学习率和检查点目录。Job 2 在保持词表、数据顺序、首尾共享、无 MTP 和余弦日程形状的前提下，检验新组合的整体收益。两个长文件名仍指向原 AdamW 配方，旧 Packed 任务从 `mtp_pretrain_ailab_swe_22m_d2_tied_nomtp.sh` 恢复。新 Job 2 使用统一编号入口和独立检查点目录。
 
+### FFN 宽度与其他参数的生效范围
+
+Job 1～5 默认仍用 680。云上在同一作业设置 `SWE_FFN_HIDDEN_SIZE=672` 即可做宽度对照，或者直接在编号脚本中写 `ffn-hidden-size=672`。脚本最终传给 WiseMLOps 的 `ffn-hidden-size` 决定模型实际形状。WebStudio 入口 `webstudio_pretrain_ailab_swe_22m.sh` 可追加 `ffn-hidden-size=672`，手动实验请单独设置 `SWE_SAVE`。通用 YAML 的 576 是 Inkling 默认值，编号脚本会覆盖它。
+
+- 预检查看 `flags.ffn-hidden-size`，启动后查看 `SWE model_code` 行的 `ffn_hidden_size`。训练配方、探针验收、终点验收和评分摘要记录实际宽度。D2 每层上投影形状为 `[2 × FFN, 512]`，下投影为 `[512, FFN]`。680 对应主干 22,798,592 个参数，672 对应 22,651,136 个参数。
+- 云上非默认宽度在检查点目录名末尾加 `_ffn672` 等后缀，探针和正式训练共用该目录。默认宽度保持原目录。缺少宽度字段的历史配方按当时真实实现恢复，D2 为 680、Inkling 为 576。评分按训练配方重建，并校验 12 层实际权重形状。原作者的公开模型仍按其自身 `config.json` 构建。
+- 对比时固定同一机器、层序、数据、起点与批量。若独立重跑同一宽度，使用新的 `SWE_RUN_ID`。
+
+| 选项 | 目前实际行为 |
+|---|---|
+| `num-layers`、`hidden-size`、`num-attention-heads`、`num-query-groups`、`kv-channels`、`group-query-attention` | 自定义 22M 主干固定 12 层、512、8 个 Q 头、2 个 KV 头、每头 64 维。配置不符会报错。层序由 D2 配方选择 |
+| `normalization`、`swiglu`、`disable-bias-linear`、`attention-dropout`、`hidden-dropout` | 固定 RMSNorm、门控 MLP、无投影偏置、两种 dropout 均为 0。更改这些标志会报错 |
+| `position-embedding-type`、`rotary-base`、`rotary-percent` | YAML 的位置编码标志固定为 `rope`。D2 全维旋转，其 S/F 基数由 `d2_layout.py` 选择。旧 Megatron 参数中的默认 `rotary_base=10000` 不能代表实际基数。显式传入两项未接入的旋转参数会报错。Inkling 的位置机制由其参考实现决定 |
+| `vocab-size`、`make-vocab-size-divisible-by`、`tokenizer-type` | 控制框架的 tokenizer 与补齐信息。实际表行数由 SWE 词表版本固定，AILab 为 64,509 行，CopyTikTok 为 32,768 行。后者的 NullTokenizer 接收 32,767 再加一行。首尾共享由 `SWE_TIE` 和 `untie-embeddings-and-output-weights` 共同核对 |
+| `seq-length`、`micro-batch-size`、`global-batch-size`、TP/PP/CP | 编号全量任务按 32,768 位置计算步数。仅支持每卡微批量 1、纯 DP、全局批量等于 DP。调整序列长度需同步修改全量计划、验收与评分窗口。`max-position-embeddings` 不决定滑窗宽度 |
+| 学习率、warmup、调度、裁剪、WD、Adam 与 Muon 参数 | 传给优化器和调度器。编号作业还会按原配方验收，新增超参对照需同步配置 `d2_cloud.py`。当前梯度分组、输入表免衰减及共享策略由 `r3_recipe.py` 决定 |
+| `transformer-impl`、`use-mcore-models` | 训练框架设置不会切换自定义主干和注意力内核。数据入口使用 `data_prefixes_and_weights`，训练器按同目录清单加载配对分片 |
+
 ### Job 3 独立词表对照
 
 克隆 Job 2，在所有节点设置 `JOB_INDEX=3` 和 `SWE_MODE=full`。保留 Job 2 的代码入口、挂载、种子、训练会话顺序、32K 序列、CSCF × 3、无 MTP、余弦日程和 AILab 模板评分。Job 3 从头初始化，独立保存到 `swe22_r3_indexed_d2_cscfx3_untied_embwd0_nomtp_muon50_998d4f0b69d7_dp32_s3668`。不加载 Job 2 权重。

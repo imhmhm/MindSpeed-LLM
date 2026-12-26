@@ -55,7 +55,7 @@ swe_run \
     seq-length=32768 \
     micro-batch-size=1 \
     global-batch-size="$world" \
-    ffn-hidden-size="$width" \
+    ffn-hidden-size="${SWE_FFN_HIDDEN_SIZE:-$width}" \
     train-iters="$steps" \
     save-interval="$interval" \
     eval-interval="$steps" \

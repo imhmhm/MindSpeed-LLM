@@ -12,7 +12,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from d2_layout import DEFAULT, init_order, init_source, model_code, rope_bases
+from d2_layout import DEFAULT, init_order, init_source, model_code, restore_layout, rope_bases
+from swe_arch import LEGACY_FFN, checked_width, checkpoint_width
 
 COPY = os.environ.get("SWE_TOKENIZER", "ailab") == "copy"
 VOCAB, BOS, EOS, EOT = (32768, 32754, 32755, 32758) if COPY else (64509, 1, 2, 340)
@@ -175,15 +176,16 @@ def gqa(q, k, v, ends, window, fast):
 
 
 class HybridBlock(nn.Module):
-    def __init__(self, kind):
+    def __init__(self, kind, ffn_hidden_size=LEGACY_FFN["d2"]):
         super().__init__()
         self.kind = kind
         self.pre = nn.Parameter(torch.ones(512))
         self.post = nn.Parameter(torch.ones(512))
         self.mix = nn.Linear(512, 1536 if kind == "c" else 768, bias=False)
         self.out = nn.Linear(512, 512, bias=False)
-        self.ff = nn.Linear(512, 2 * 680, bias=False)
-        self.down = nn.Linear(680, 512, bias=False)
+        width = checked_width(ffn_hidden_size)
+        self.ff = nn.Linear(512, 2 * width, bias=False)
+        self.down = nn.Linear(width, 512, bias=False)
         if kind == "c":
             self.taps = nn.Parameter(torch.empty(7, 512))
             nn.init.uniform_(self.taps, -(7**-0.5), 7**-0.5)
@@ -212,14 +214,14 @@ class HybridBlock(nn.Module):
 
 
 class Hybrid(nn.Module):
-    def __init__(self):
+    def __init__(self, ffn_hidden_size=LEGACY_FFN["d2"]):
         super().__init__()
         self.embed = nn.Embedding(VOCAB, 512)
         # Draw all weights in the historical order, including the convolution taps.
         self.pattern = os.environ.get("SWE_D2_PATTERN", DEFAULT)
         self.model_code = model_code("d2", self.pattern)
         self.init_order = init_order(self.pattern)
-        layers = [HybridBlock(k) for k in init_source(self.pattern)]
+        layers = [HybridBlock(k, ffn_hidden_size) for k in init_source(self.pattern)]
         self.layers = nn.ModuleList(layers[i] for i in self.init_order)
         self.norm = nn.Parameter(torch.ones(512))
         self.lm_head = nn.Linear(512, VOCAB, bias=False)
@@ -234,11 +236,14 @@ class Hybrid(nn.Module):
         return norm(x, self.norm)
 
 
-def backbone(name, *, optimized=True, published_config=None):
-    if name == "d2":
-        return Hybrid()
-    if name != "inkling":
+def backbone(name, *, optimized=True, published_config=None, ffn_hidden_size=None):
+    if name not in LEGACY_FFN:
         raise ValueError(name)
+    if published_config is not None and (name != "inkling" or ffn_hidden_size is not None):
+        raise ValueError("The published Inkling checkpoint supplies its own architecture")
+    width = LEGACY_FFN[name] if ffn_hidden_size is None else checked_width(ffn_hidden_size)
+    if name == "d2":
+        return Hybrid(width)
     public = reference()
     if optimized:
         # Separate module namespace so the pristine published implementation is available for parity.
@@ -263,7 +268,7 @@ def backbone(name, *, optimized=True, published_config=None):
         impl = public
     config = published_config or dict(
         hidden=512,
-        inter=576,
+        inter=width,
         layers=12,
         heads=8,
         kv_heads=2,
@@ -275,6 +280,24 @@ def backbone(name, *, optimized=True, published_config=None):
         loop_num_passes=1,
     )
     model = impl.Inkling2Mini(config)
+    return model
+
+
+def checkpoint_backbone(checkpoint, recipe):
+    """Recreate the trained shape, sharing policy and positional encoding for scoring."""
+    arm = recipe["arm"]
+    settings = recipe.get("ablation", {})
+    width = checkpoint_width(checkpoint, recipe)
+    if arm == "d2":
+        restore_layout(settings)
+    model = backbone(arm, ffn_hidden_size=width)
+    if settings.get("tied"):
+        from r3_recipe import share
+        share(model, settings["input_scale"])
+    model.load_state_dict({
+        k.removeprefix("backbone."): v
+        for k, v in checkpoint["model"].items() if k.startswith("backbone.")
+    })
     return model
 
 

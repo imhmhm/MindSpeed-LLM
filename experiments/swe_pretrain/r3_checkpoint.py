@@ -4,6 +4,7 @@ import json
 import sys
 from full_plan import check
 from d2_layout import LFM12
+from swe_arch import LEGACY_FFN, checkpoint_width
 from local_wave import FRAMEWORK, get_checkpoint
 
 
@@ -28,6 +29,7 @@ def verify_probe(save, folder, trial, audit):
     plan = json.loads((folder / "plan.json").read_text())
     setting = recipe["ablation"]
     state = obj["model"]
+    width = checkpoint_width(obj, recipe)
     if "pattern" in trial:
         check(setting["pattern"] == trial["pattern"], "Wrong checkpoint layout")
         for i, kind in enumerate(trial["pattern"]):
@@ -72,6 +74,8 @@ def verify_probe(save, folder, trial, audit):
     ref = json.loads((audit / ("cpu_" + plan["tokenizer"] + ".json")).read_text())
     variant = ("tied" if trial["tied"] else "base") if trial["mtp"] else "nomtp"
     expected = dict(ref[plan["arm"]]["variants"][variant]["numel"])
+    # The reference audit used the original width. All three SwiGLU matrices route to Muon.
+    expected["muon"] += 12 * 3 * 512 * (width - LEGACY_FFN[plan["arm"]])
     if trial["tied"] and not trial["mtp"]:
         # The untied no-MTP audit has one extra vocabulary matrix in the AdamW group.
         expected["adamw"] -= state["backbone.lm_head.weight"].numel()

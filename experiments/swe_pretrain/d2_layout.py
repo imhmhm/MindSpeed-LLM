@@ -18,7 +18,11 @@ def rope_bases():
 
 def restore_layout(settings):
     """Choose the checkpoint's layer order and RoPE even in a different scoring shell."""
-    os.environ["SWE_D2_PATTERN"] = settings.get("pattern", DEFAULT)
+    # An absent pattern is part of the original Job 1 recipe.
+    if "pattern" in settings:
+        os.environ["SWE_D2_PATTERN"] = settings["pattern"]
+    else:
+        os.environ.pop("SWE_D2_PATTERN", None)
     bases = settings.get("rope_bases", DEFAULT_ROPE)
     if bases == DEFAULT_ROPE:
         os.environ.pop("SWE_D2_ROPE", None)

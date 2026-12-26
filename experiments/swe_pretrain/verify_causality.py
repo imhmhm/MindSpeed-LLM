@@ -8,14 +8,16 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from models import backbone
+from models import checkpoint_backbone
 
 
 @torch.inference_mode()
 def check(arm, checkpoint, dev, device):
-    state = torch.load(checkpoint, map_location="cpu", weights_only=False)["model"]
-    model = backbone(arm)
-    model.load_state_dict({k[9:]: v for k, v in state.items() if k.startswith("backbone.")})
+    state = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    recipe = json.loads((Path(checkpoint).parents[2] / "recipe.json").read_text())
+    if recipe["arm"] != arm:
+        raise ValueError("Incorrect checkpoint arm")
+    model = checkpoint_backbone(state, recipe)
     del state
     dtype = torch.float32 if device.type == "cpu" else torch.bfloat16
     model.to(device=device, dtype=dtype).eval()

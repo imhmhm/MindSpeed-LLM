@@ -18,6 +18,7 @@ from models import backbone, initialize, weighted_ce, BOS, EOS, VOCAB
 from packed import Packed
 from objective import role_weights, auxiliary_scale, conjugate_map, valid_categories
 from auxiliary import Horizon
+from swe_arch import checked_width, recipe_width, reject_rotary_override, validate_architecture
 from d2_layout import DEFAULT, model_code
 from r3_recipe import ablation, matrix_names, muon_route, skip_decay_with_input_embedding, share
 
@@ -56,6 +57,7 @@ def datasets(counts):
             objective=os.environ.get("SWE_LOSS", "role"),
             seed=args.seed,
             seq_length=args.seq_length,
+            ffn_hidden_size=checked_width(args.ffn_hidden_size),
             global_batch=args.global_batch_size,
             steps=args.train_iters,
             optimization="adamw_cosine",
@@ -72,13 +74,16 @@ def datasets(counts):
                 signature["optimization"] = signature["optimization"].removesuffix("cosine") + "sr49_fixed"
         code = model_code(signature["arm"], os.environ.get("SWE_D2_PATTERN", DEFAULT))
         signature["model_code"] = code
-        print(f"SWE model_code={code} optimizer={args.optimizer} peak={args.lr}", flush=True)
+        print(f"SWE model_code={code} ffn_hidden_size={args.ffn_hidden_size} optimizer={args.optimizer} peak={args.lr}", flush=True)
         if settings and "rope_bases" in settings:
             print(f"SWE D2 full-head RoPE bases={settings['rope_bases']}", flush=True)
         manifest = Path(os.environ["SWE_SAVE"]) / "recipe.json"
         if manifest.exists():
             old = json.loads(manifest.read_text())
             # Existing R2/R3 checkpoints predate display codes. Derive them without rewriting.
+            old["ffn_hidden_size"] = recipe_width(old)
+            if old["ffn_hidden_size"] != signature["ffn_hidden_size"]:
+                raise ValueError("SWE_SAVE contains a different FFN width. Choose a new run directory.")
             old.setdefault("model_code", model_code(old["arm"], old.get("ablation", {}).get("pattern", DEFAULT)))
             if old != signature:
                 raise ValueError("Checkpoint directory belongs to a different SWE recipe or training stream")
@@ -91,7 +96,7 @@ class SWEModel(MegatronModule):
     def __init__(self, config):
         super().__init__(config)
         args = get_args()
-        self.backbone = backbone(os.environ["SWE_ARM"])
+        self.backbone = backbone(os.environ["SWE_ARM"], ffn_hidden_size=args.ffn_hidden_size)
         initialize(self.backbone, args.seed)
         settings = ablation(args) or {}
         self.share_embeddings_and_output_weights = settings.get("tied", False)
@@ -205,6 +210,9 @@ def provider(pre_process=True, post_process=True, **kwargs):
     )
     assert args.micro_batch_size == 1 and args.global_batch_size == ps.get_data_parallel_world_size()
     assert not args.calculate_per_token_loss and get_tokenizer().vocab_size in (VOCAB, (VOCAB+127)//128*128)
+    validate_architecture(args)
+    if os.environ.get("SWE_R3") != "1" and not args.untie_embeddings_and_output_weights:
+        raise ValueError("SWE R2 requires untie-embeddings-and-output-weights=true")
     return SWEModel(core_transformer_config_from_args(args))
 
 
@@ -240,6 +248,7 @@ def step(iterator, model):
 
 
 if __name__ == "__main__":
+    reject_rotary_override(sys.argv[1:])
     save = Path(os.environ["SWE_SAVE"])
     save.mkdir(parents=True, exist_ok=True)
     sys.argv[sys.argv.index("--save") + 1] = str(save)
