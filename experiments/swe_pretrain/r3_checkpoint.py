@@ -17,16 +17,19 @@ def verify_probe(save, folder, trial, audit):
 
     path = get_checkpoint(save, 120)
     out = folder / "probe_checkpoint.json"
+    plan = json.loads((folder / "plan.json").read_text())
+    batch = plan.get("global_batch", 8)
+    samples = 120 * batch
     if not path:
+        receipt = json.loads(out.read_text()) if out.is_file() else {}
         check(
-            out.is_file() and json.loads(out.read_text())["trial"] == trial,
+            receipt.get("passed") and receipt["trial"] == trial and receipt["consumed_samples"] == samples,
             "Missing precision and optimizer probe receipt",
         )
         return
     obj = torch.load(path, map_location="cpu", mmap=True, weights_only=False)
     args = obj["args"]
     recipe = json.loads((save / "recipe.json").read_text())
-    plan = json.loads((folder / "plan.json").read_text())
     setting = recipe["ablation"]
     state = obj["model"]
     width = checkpoint_width(obj, recipe)
@@ -36,9 +39,11 @@ def verify_probe(save, folder, trial, audit):
             check((f"backbone.layers.{i}.taps" in state) == (kind == "c"), "Wrong convolution placement")
     check(
         obj["iteration"] == 120
-        and args.consumed_train_samples == 960
+        and args.consumed_train_samples == samples
+        and args.global_batch_size == recipe["global_batch"] == batch
+        and args.micro_batch_size == 1 and args.world_size == 8
         and obj["rng_state"]
-        and obj["opt_param_scheduler"]["num_steps"] == 960,
+        and obj["opt_param_scheduler"]["num_steps"] == samples,
         "Probe cursor or RNG mismatch",
     )
     wsd = trial.get("scheduler") == "sr49_fixed"
@@ -108,7 +113,7 @@ def verify_probe(save, folder, trial, audit):
     if args.optimizer == "adam":
         expected = dict(adamw=sum(expected.values()), muon=0)
     check(counts == expected, f"Unexpected optimizer split {counts}, expected {expected}")
-    data = dict(trial=trial, counts=counts, consumed_samples=960, iteration=120, passed=True)
+    data = dict(trial=trial, counts=counts, consumed_samples=samples, iteration=120, passed=True)
     tmp = out.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n")
     tmp.replace(out)

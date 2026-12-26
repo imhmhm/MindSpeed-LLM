@@ -30,7 +30,7 @@ Job 1～5 默认仍用 680。云上在同一作业设置 `SWE_FFN_HIDDEN_SIZE=67
 | `normalization`、`swiglu`、`disable-bias-linear`、`attention-dropout`、`hidden-dropout` | 固定 RMSNorm、门控 MLP、无投影偏置、两种 dropout 均为 0。更改这些标志会报错 |
 | `position-embedding-type`、`rotary-base`、`rotary-percent` | YAML 的位置编码标志固定为 `rope`。D2 全维旋转，其 S/F 基数由 `d2_layout.py` 选择。旧 Megatron 参数中的默认 `rotary_base=10000` 不能代表实际基数。显式传入两项未接入的旋转参数会报错。Inkling 的位置机制由其参考实现决定 |
 | `vocab-size`、`make-vocab-size-divisible-by`、`tokenizer-type` | 控制框架的 tokenizer 与补齐信息。实际表行数由 SWE 词表版本固定，AILab 为 64,509 行，CopyTikTok 为 32,768 行。后者的 NullTokenizer 接收 32,767 再加一行。首尾共享由 `SWE_TIE` 和 `untie-embeddings-and-output-weights` 共同核对 |
-| `seq-length`、`micro-batch-size`、`global-batch-size`、TP/PP/CP | 编号全量任务按 32,768 位置计算步数。仅支持每卡微批量 1、纯 DP、全局批量等于 DP。调整序列长度需同步修改全量计划、验收与评分窗口。`max-position-embeddings` 不决定滑窗宽度 |
+| `seq-length`、`micro-batch-size`、`global-batch-size`、TP/PP/CP | 编号全量任务按 32,768 位置计算步数。编号云任务使用每卡微批量 1、纯 DP、全局批量等于 DP。下方本地无 MTP 学习率队列单独指定 GBS32。调整序列长度需同步修改全量计划、验收与评分窗口。`max-position-embeddings` 不决定滑窗宽度 |
 | 学习率、warmup、调度、裁剪、WD、Adam 与 Muon 参数 | 传给优化器和调度器。编号作业还会按原配方验收，新增超参对照需同步配置 `d2_cloud.py`。当前梯度分组、输入表免衰减及共享策略由 `r3_recipe.py` 决定 |
 | `transformer-impl`、`use-mcore-models` | 训练框架设置不会切换自定义主干和注意力内核。数据入口使用 `data_prefixes_and_weights`，训练器按同目录清单加载配对分片 |
 
@@ -327,3 +327,15 @@ python -u r3_stage5.py "$EXPERIMENT_ROOT" --cache "$CACHE" --run >> "$v/logs/wsd
 ```
 
 两主干分别选 AILab 的 2B 双种子平均同模板 BPB 最低的优化器及峰值。对照种子 3668，相同预算、独立词表、相同 MTP。先验证前 120 步及调度器状态，再从检查点继续。训练入口在当前进程使用 sr-49 固定步数曲线，避免原生 WSD 取整和首步偏移。独立记录 `analysis_wsd.json`，报告 WSD 减 cosine 的仓库配对差。当前不切换墙钟、动态批量或原作者分片优化器。
+
+### 本地 8 卡复核云上 Job 2 的学习率
+
+用 `r3_batch_lr.py` 读取原始等会话账本。GBS32、32K、MBS1，每卡累积 4 次。按整步的角色权重总和归一化，逐行应用原训练 mask。最后一批补齐且不计分，吞吐按 8 卡计算。此入口固定 D2-CSCF×3 首尾共享、AILab、无 MTP、余弦、Muon + AdamW，使用 WiseMLOps WebStudio 脚本。旧队列保留 GBS8。不能跨批量恢复训练。
+
+```bash
+export SWE_UPSTREAM=/path/to/swe_reference
+python experiments/swe_pretrain/r3_batch_lr.py --cache "$DATA_ROOT" --saves "$SAVE_ROOT" \
+    --results "$RESULT_ROOT" --budgets "$SESSION_LEDGER" --tier 2b --peak 60 --preview
+```
+
+`--peak` 单位为 1e-4。移除 `--preview` 前核对完整数据清单、同模板 Dev 和本机 8 卡空闲状态。缓存根下有 hf_model、ml_data__ailab_swe_r2 和 ml_data__copytiktok_swe_r2。结果目录使用独立子目录，复用已核验的 audit/cpu_ailab.json 分组清单。先跑 120 步精度与吞吐验收，再从同一检查点继续。按真实会话 token 数除以 1,048,576 向上取整，0.4B、2B 和 10B 对应 476、2,378 和 11,892 步。只将同形状同数据同种子下的结果用于云上学习率排序。

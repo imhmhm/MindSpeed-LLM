@@ -50,25 +50,34 @@ def schedule(cache, results):
     return dict(budgets=pairs, jobs=jobs)
 
 
-def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
+def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False,global_batch=8):
     tag=TAGS[kind]
     name=trial['name'] if trial else f'{kind}_{arm}_{tier}_s{seed}'
+    if global_batch != 8:
+        if (not trial or not limit or trial['mtp'] or trial.get("scheduler") == "sr49_fixed"
+                or global_batch < 8 or global_batch % 8 or not name.endswith(f"_gbs{global_batch}")):
+            raise ValueError("Accumulated LR runs need separate, no-MTP cosine trials")
+        if steps != -(-limit['tokens'] // (32768 * global_batch)):
+            raise ValueError("Recompute the horizon from the matched document prefix")
+    positions = steps * 32768 * global_batch
     folder=results/name
     if not preview:
         folder.mkdir(exist_ok=True)
     save=saves/name
     training=cache/('ml_data__'+tag)/'swe_pretrain_21mix'
-    marker=prefix_marker(training)
+    marker="ready.json" if tier == "10b" else prefix_marker(training)
+    if global_batch != 8 and not (training/marker).is_file():
+        raise FileNotFoundError(training/marker)
     while not (training/marker).is_file():
         if list((cache/'parts'/kind).glob('*/rejects.json')):
             raise RuntimeError(f'Unresolved data issue: {kind}')
         time.sleep(5)
     data=json.loads((training/marker).read_text())
-    assert data['kind']==kind and data['docs']==65536 and len(data['by_source'])==21
-    assert data['tokens']>steps*262144 and not data['rejected']
+    assert data['kind']==kind and data['docs']==(1756559 if marker=="ready.json" and (global_batch != 8 or tier=="10b") else 65536) and len(data['by_source'])==21
+    assert data['tokens']>positions and not data['rejected']
     if kind=='ailab':
         other=cache/('ml_data__'+TAGS['copy'])/'swe_pretrain_21mix'
-        other=other/prefix_marker(other)
+        other=other/("ready.json" if data["docs"] == 1756559 else prefix_marker(other))
         assert data['session_order_sha256']==json.loads(other.read_text())['session_order_sha256']
     log=folder/'train.log'
     view=training_view(kind)
@@ -86,16 +95,22 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
          f'model_name={tag}',f'tokenizer_tag={tag}',f'dataset_name={dataset}',
          f'data_prefixes_and_weights=[{prefix}]','seq-length=32768',f'train-iters={steps}',
          f'eval-interval={steps}',f'save-interval={500 if steps<2000 else 1500}',f'seed={seed}']
+    if global_batch != 8:
+        cmd.append(f'global-batch-size={global_batch}')
     if kind=='copy':
         # No live tokenization. NullTokenizer reserves one EOD row internally.
         cmd+=['tokenizer-type=NullTokenizer','vocab-size=32767']
-    plan=dict(name=name,tokenizer=kind,arm=arm,seed=seed,tokens=steps*262144,steps=steps,command=cmd,
+    plan=dict(name=name,tokenizer=kind,arm=arm,seed=seed,tokens=positions,steps=steps,command=cmd,
               template_sha256=data['template_sha256'],tokenizer_sha256=data['tokenizer_sha256'],
               evaluation_view=view,dev_sha256=digest(dev/'ready.json'),manifest_sha256=digest(training/marker),
               code=subprocess.check_output(['git','rev-parse','HEAD'],cwd=FRAMEWORK,text=True).strip(),
               source_hashes={n:digest(HERE/n) for n in ('train.py','models.py','d2_layout.py','objective.py','packed.py','matched_dev.py','score_dev.py','auxiliary.py')})
+    if global_batch != 8:
+        plan.update(global_batch=global_batch, accumulation=global_batch//8)
+        plan["source_hashes"]["swe_batch.py"] = digest(HERE/"swe_batch.py")
+        env["SWE_UPSTREAM"] = os.environ.get("SWE_UPSTREAM", env["SWE_UPSTREAM"])
     wsd = trial is not None and trial.get("scheduler") == "sr49_fixed"
-    for key in ("SWE_PAIRED_PREFIX", "SWE_R3", "SWE_TIE", "SWE_MTP", "SWE_SR49_FIXED", "SWE_D2_PATTERN", "SWE_D2_ROPE"):
+    for key in ("SWE_PAIRED_PREFIX", "SWE_R3", "SWE_TIE", "SWE_MTP", "SWE_SR49_FIXED", "SWE_D2_PATTERN", "SWE_D2_ROPE", "SWE_EMBED_NO_WD"):
         env.pop(key, None)
     if trial:
         if not limit or limit["kind"] != kind:
@@ -129,7 +144,7 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
         plan["actual_tokens"] = limit["tokens"]
     if limit:
         env["SWE_PAIRED_PREFIX"] = json.dumps(limit, sort_keys=True)
-        plan.update(paired_prefix=limit, padding=steps*262144-limit["tokens"])
+        plan.update(paired_prefix=limit, padding=positions-limit["tokens"])
         plan["source_hashes"]["paired_budget.py"] = digest(HERE/"paired_budget.py")
     if a.data_format=='indexed':
         manifest='indexed_prefix_2b.json' if marker=='prefix_2b.json' else 'indexed.json'
@@ -158,15 +173,15 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
         elif prev.get('evaluation_view', view)!=view or prev['dev_sha256']!=plan['dev_sha256']:
             raise ValueError('Dev has changed')
     else:dump(receipt,plan)
-    print('Arm',name,'positions',steps*262144,flush=True)
+    print('Arm',name,'positions',positions,flush=True)
     final=get_checkpoint(save,steps)
     if not final:
-        probe = tier=='400m' or wsd
+        probe = tier=='400m' or wsd or global_batch != 8
         if not (save/'latest_checkpointed_iteration.txt').exists() and probe:
             run(cmd+['exit-interval=120','save-interval=120'],log,env)
             if not get_checkpoint(save,120): raise ValueError('Missing throughput checkpoint')
         if probe:
-            m=summarize(log,True)
+            m=summarize(log,True,global_batch)
             if not m.get('valid'):raise ValueError('Invalid 20 + 100 timing receipt')
             dump(folder/'probe.json',m)
         if trial and probe:
@@ -174,7 +189,7 @@ def run_arm(kind,arm,tier,steps,seed,index,limit=None,trial=None,preview=False):
             verify_probe(save, folder, trial, results/"audit")
         run(cmd,log,env)
         final=get_checkpoint(save,steps)
-    stats=summarize(log,True)
+    stats=summarize(log,True,global_batch)
     if not final or not stats.get('valid') or stats['completed_step']!=steps:
         raise ValueError(f'Invalid endpoint {name}')
     dump(folder/'timings.json',stats)

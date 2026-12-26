@@ -23,7 +23,7 @@ RUNS = {
 }
 
 
-def summarize(path, require_probe):
+def summarize(path, require_probe, global_batch=8):
     log = path.read_text(errors="replace")
     seq = re.search(r"^  seq_length \.{2,} (\d+)", log, re.M)
     steps = {
@@ -45,17 +45,18 @@ def summarize(path, require_probe):
         ):
             return dict(**r, valid=False)
         ms = np.array([s[0] for s in measured])
-        gbs = {s[1] for s in measured}
-        assert gbs == {8}
+        if global_batch < 8 or global_batch % 8 or {s[1] for s in steps.values()} != {global_batch}:
+            raise ValueError("Unexpected eight-card SWE batch in training log")
+        per_rank = global_batch // 8
         length = int(seq[1])
-        v = length * 1000 / float(ms.mean())
+        v = per_rank * length * 1000 / float(ms.mean())
         last_step = max(steps)
         assert set(steps) == set(range(1, last_step + 1))
         reported_seconds = sum(s[0] / 1000 for s in steps.values())
         r.update(
             valid=True,
             seq=length,
-            GBS=8,
+            GBS=global_batch,
             npu=8,
             p50_ms=float(np.median(ms)),
             p95_ms=float(np.percentile(ms, 95)),
@@ -63,7 +64,7 @@ def summarize(path, require_probe):
             tokens_s_npu=v,
             physical_steps=last_step,
             reported_train_seconds=reported_seconds,
-            all_steps_tokens_s_npu=last_step * length / reported_seconds,
+            all_steps_tokens_s_npu=last_step * per_rank * length / reported_seconds,
             warmup_seconds=sum(steps[i][0] for i in range(1, 21)) / 1000,
             rank0_first_step_peak_mib=[float(x) for x in re.findall(r"max allocated: ([\d.]+)", log)][
                 :1

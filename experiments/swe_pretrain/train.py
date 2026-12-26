@@ -1,5 +1,6 @@
 """Native MindSpeed/Megatron DP pretraining on the packed SWE token/category stream."""
 
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ from megatron.training.arguments import core_transformer_config_from_args
 from mindspeed_llm.training.training import pretrain
 from models import backbone, initialize, weighted_ce, BOS, EOS, VOCAB
 from packed import Packed
+from swe_batch import UpdateRows, accumulation_steps, micro_loss
 from objective import role_weights, auxiliary_scale, conjugate_map, valid_categories
 from auxiliary import Horizon
 from swe_arch import checked_width, recipe_width, reject_rotary_override, validate_architecture
@@ -150,7 +152,7 @@ class SWEModel(MegatronModule):
     def set_input_tensor(self, tensor):
         assert tensor is None or (isinstance(tensor, list) and tensor == [None])
 
-    def forward(self, ids, targets, cats, progress):
+    def forward(self, ids, targets, cats, progress, weights=None):
         if self.training and torch.is_grad_enabled() and self.probe_handles:
             if self.probe_started:
                 assert set(self.probe_grads) == set(
@@ -175,9 +177,14 @@ class SWEModel(MegatronModule):
         if self.training and torch.is_grad_enabled():
             assert h.requires_grad, "Hidden states detached inside the published inference code"
         head = self.backbone.lm_head.weight
-        table = torch.tensor(role_weights(progress), device=ids.device, dtype=torch.float32)
         cats = valid_categories(ids, targets, cats, BOS, EOS)
-        w = table[cats]
+        if weights is None:
+            table = torch.tensor(role_weights(progress), device=ids.device, dtype=torch.float32)
+            w = table[cats]
+        else:
+            if self.horizons or weights.dtype != torch.float32:
+                raise ValueError("Accumulation needs FP32 weights and no MTP")
+            w = weights
         h = h.to(head.dtype)
         if not self.auxiliary:
             return torch.stack((weighted_ce(h, head, targets, w), w.sum()))
@@ -208,7 +215,13 @@ def provider(pre_process=True, post_process=True, **kwargs):
         == args.context_parallel_size
         == 1
     )
-    assert args.micro_batch_size == 1 and args.global_batch_size == ps.get_data_parallel_world_size()
+    dp = ps.get_data_parallel_world_size()
+    count = accumulation_steps(
+        args.global_batch_size, dp, args.micro_batch_size,
+        mtp=os.environ.get("SWE_LOSS") == "swarm" and os.environ.get("SWE_MTP") != "0",
+        rampup=getattr(args, "rampup_batch_size", None),
+    )
+    print(f"SWE DP={dp} micro=1 accumulation={count} global_batch={args.global_batch_size}", flush=True)
     assert not args.calculate_per_token_loss and get_tokenizer().vocab_size in (VOCAB, (VOCAB+127)//128*128)
     validate_architecture(args)
     if os.environ.get("SWE_R3") != "1" and not args.untie_embeddings_and_output_weights:
@@ -232,8 +245,21 @@ def loss_func(pair):
     return loss, metrics
 
 
-def step(iterator, model):
-    batch = next(iterator)
+def accumulated_loss(pair, *, global_weight, batch, count):
+    if pair.numel() != 2:
+        raise ValueError("SWE accumulation expects a single objective")
+    numerator = pair[:1].detach().clone()
+    torch.distributed.all_reduce(numerator, group=ps.get_data_parallel_group())
+    # Megatron sums numerator and denominator separately for the logged step loss.
+    metric_weight = global_weight.clamp_min(float(batch)) / count
+    return micro_loss(pair[0], global_weight, batch), {"lm loss": (numerator[0], metric_weight)}
+
+
+def load_row(batch):
+    return tuple(batch[k].npu(non_blocking=True) for k in ("ids", "targets", "cats"))
+
+
+def step(iterator, model, *, window=None):
     args = get_args()
     fraction = min(1.0, getattr(args, "curr_iteration", 0) / max(1, args.train_iters - 1))
     if torch.is_grad_enabled() and getattr(args, "curr_iteration", -1) == args.train_iters - 1:
@@ -243,8 +269,19 @@ def step(iterator, model):
             f"reserved {torch.npu.max_memory_reserved()} bytes",
             flush=True,
         )
-    pair = model(*(batch[k].npu(non_blocking=True) for k in ("ids", "targets", "cats")), fraction)
-    return pair, loss_func
+    count = args.global_batch_size // ps.get_data_parallel_world_size()
+    if count == 1:
+        return model(*load_row(next(iterator)), fraction), loss_func
+    from megatron.core.num_microbatches_calculator import get_num_microbatches
+
+    if count != get_num_microbatches():
+        raise ValueError("Unexpected SWE gradient accumulation count")
+    row, weights, total = window.take(
+        iterator, load_row, count, fraction, BOS, EOS, ps.get_data_parallel_group()
+    )
+    return model(*row, fraction, weights=weights), partial(
+        accumulated_loss, global_weight=total, batch=args.global_batch_size, count=count
+    )
 
 
 if __name__ == "__main__":
@@ -263,4 +300,5 @@ if __name__ == "__main__":
     skip_decay = skip_decay_with_input_embedding if os.environ.get("SWE_EMBED_NO_WD") == "1" else None
     if skip_decay and os.environ.get("SWE_R3") != "1":
         raise ValueError("Input embedding decay override requires an R3 recipe")
-    pretrain(datasets, provider, ModelType.encoder_or_decoder, step, no_wd_decay_cond=skip_decay)
+    pretrain(datasets, provider, ModelType.encoder_or_decoder, partial(step, window=UpdateRows()),
+             no_wd_decay_cond=skip_decay)
